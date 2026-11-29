@@ -117,3 +117,11 @@ example: sukey help
 level: power
 apps: Shizuku (set up and running)
 warning: Can remove or freeze apps, grant permissions and change phone-wide Android settings. Read each prompt before you say yes.
+
+name: boxkey
+short: Linux containers, no root
+long: Runs Ubuntu, Debian, Alpine and more inside Termux with proot-distro. No root, not Docker. "boxkey guide" explains what containers are for and what goes in one.
+example: boxkey guide
+level: power
+pkgs: proot-distro
+warning: "boxkey remove" deletes a container and every file saved inside it, for good (it asks you to type the name). Containers can use a few GB once you install things.

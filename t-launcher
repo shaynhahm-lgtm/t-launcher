@@ -10,7 +10,7 @@
 #  - Enter opens any file with the right thing (topen); Tab = action menu
 #  - NEW in v9: Share to t-launcher (Share → Termux → Edit lands in an inbox), Delete → trash
 #  - Add-ons: dropwatch, cardkey, netkey, offset, tdoctor, clipkey, talk, sukey, cleankey,
-#    recentkey, storekey (9.5)
+#    recentkey, storekey (9.5), boxkey (9.6)
 #  - NEW in v9.4: a first-run walkthrough (t-launcher --tour runs it again)
 #  - 10 file managers one tap away (fmget), pkgkey + fkey built in
 #  - ".." always goes up; Esc goes back like a browser
@@ -21,7 +21,7 @@
 
 set -uo pipefail
 
-VERSION=9.5
+VERSION=9.6
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 QSELF="$(printf '%q' "$SELF")"
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/t-launcher"
@@ -76,7 +76,7 @@ MENU_LABEL="Menu: split, add-ons, tools, settings"
 FIELDKIT_DIR="$HOME/fieldkit"
 DL="/storage/emulated/0/Download"
 [ -d "$DL" ] || DL="$HOME/storage/downloads"
-ADDONS_BUILTIN="dropwatch cardkey netkey offset tdoctor clipkey talk sukey cleankey recentkey storekey"
+ADDONS_BUILTIN="dropwatch cardkey netkey offset tdoctor clipkey talk sukey cleankey recentkey storekey boxkey"
 ADDONS="$ADDONS_BUILTIN"
 
 # ---------- Add-on index (addons/INDEX): descriptions, needs, warnings ----------
@@ -1280,6 +1280,7 @@ addon_desc() { # short menu blurb: from the index, else the built-in one
     cleankey)  echo "safe cleanup + undo" ;;
     recentkey) echo "recent files" ;;
     storekey)  echo "what's eating storage" ;;
+    boxkey)    echo "Linux containers, no root" ;;
   esac
 }
 # recentkey (add-on #10, Quinn's): t-launcher tells it what you open, share, move and rename.
