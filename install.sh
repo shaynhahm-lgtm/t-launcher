@@ -72,7 +72,7 @@ if [ "${1:-}" = "--uninstall" ]; then
   [ -n "$CHANGED" ] && echo "Left alone (changed since t-launcher installed it, so it's yours now):$CHANGED"
   [ -n "$KEPT" ] && echo "Left alone in ~/bin (not clearly a t-launcher add-on, so not deleted):$KEPT"
   [ -d "$HOME/.local/share/cleankey/trash" ] && echo "cleankey's trash was kept (your files): ~/.local/share/cleankey/trash and /sdcard/.cleankey-trash"
-  [ -n "$(ls -A "$PREFIX/var/lib/proot-distro/installed-rootfs" 2>/dev/null)" ] \
+  [ -n "$(ls -A "$PREFIX/var/lib/proot-distro/containers" "$PREFIX/var/lib/proot-distro/installed-rootfs" 2>/dev/null | grep -v -e ':$' -e '^$')" ] \
     && echo "Containers were kept (yours, and proot-distro's): see them with  proot-distro list, remove one with  proot-distro remove NAME"
   exit 0
 fi
