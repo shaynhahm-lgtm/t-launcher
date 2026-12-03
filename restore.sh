@@ -167,13 +167,19 @@ if [ -f "$HOME/fieldkit/server.py" ]; then
   pgrep -f "fieldkit/server.py" >/dev/null 2>&1 || (cd ~/fieldkit && nohup python3 "$HOME/fieldkit/server.py" >~/fieldkit.log 2>&1 &)
 fi
 [ -x "$HOME/appdrop/appdrop.sh" ] && alias appdrop="$HOME/appdrop/appdrop.sh"
+# Cardputer flasher: serves ~/flasher on port 8090 and opens it in the browser
+flasher() {
+  [ -f "$HOME/flasher/flasher.html" ] || { echo "No flasher page yet. Run the restore paste again."; return 1; }
+  pgrep -f "http.server 8090" >/dev/null 2>&1 || (cd "$HOME/flasher" && nohup python3 -m http.server 8090 >"$HOME/flasher.log" 2>&1 &)
+  sleep 2; termux-open-url "http://localhost:8090/flasher.html"
+}
 [ -f "$HOME/.config/broot/launcher/bash/br" ] && source "$HOME/.config/broot/launcher/bash/br"
 command -v zoxide >/dev/null && eval "$(zoxide init zsh)"
 
 # dropwatch autostart (you had this before)
 [ -x "$HOME/bin/dropwatch" ] && "$HOME/bin/dropwatch" start --quiet 2>/dev/null
 ZSHRC
-ok "Your aliases: update, py, serve, myip, ubuntu, startssh, stopssh, t, ta, tls, cheat"
+ok "Your aliases: update, py, serve, myip, ubuntu, startssh, stopssh, t, ta, tls, cheat, flasher"
 
 cat >"$HOME/cheatsheet.txt" <<'CHEAT'
 === TERMUX CHEAT SHEET ===
@@ -184,6 +190,7 @@ TMUX:       t = open tmux   ta = attach   tls = list sessions
             Ctrl+b |  split side by side   Ctrl+b -  split top/bottom   Ctrl+b arrows  move between panes
 NETWORKING: nmap = scan networks   ssh = connect remote   netkey = network scanner menu
 LAUNCHER:   t-launcher = color-coded file launcher   pkgkey   fkey   cheat = this sheet
+CARDPUTER:  flasher = open the Cardputer flasher page (plug the Cardputer in with USB-C first)
 BACKUP:     toolkit-sync = save your setup to your private GitHub toolkit
 CHEAT
 ok "Cheat sheet (type: cheat)"
@@ -218,6 +225,15 @@ else
   miss "t-launcher (install failed; see ~/restore.log)"
 fi
 rm -f "$f"
+
+# ---------------------------------------------------------------- 7b. Cardputer flasher page
+say "Cardputer flasher page"
+mkdir -p "$HOME/flasher"
+if curl -fsSL "$RAW/tools/flasher.html" -o "$HOME/flasher/flasher.html.part" && [ -s "$HOME/flasher/flasher.html.part" ]; then
+  mv -f "$HOME/flasher/flasher.html.part" "$HOME/flasher/flasher.html"; ok "Cardputer flasher (type: flasher)"
+else
+  rm -f "$HOME/flasher/flasher.html.part"; miss "Cardputer flasher page (download failed; run this again)"
+fi
 
 # ---------------------------------------------------------------- 8. Ubuntu
 if ! skipping ubuntu; then
