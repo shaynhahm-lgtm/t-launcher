@@ -219,12 +219,20 @@ if command -v zsh >/dev/null; then chsh -s zsh >>"$LOG" 2>&1 && ok "zsh is your 
 # ---------------------------------------------------------------- 7. t-launcher, your full copy
 say "t-launcher (your full copy, every add-on)"
 f="$(mktemp)"
-if curl -fsSL "$RAW/install.sh" -o "$f" && bash "$f" --addons </dev/null >>"$LOG" 2>&1; then
+KEEPMOD=0   # dev mode already on: like t-launcher's own Update, leave files you changed alone
+[ -x "$PREFIX/bin/t-launcher" ] && [ "$(bash "$PREFIX/bin/t-launcher" --dev status 2>/dev/null)" = on ] && KEEPMOD=1
+if curl -fsSL "$RAW/install.sh" -o "$f" && T_KEEP_MODIFIED="$KEEPMOD" bash "$f" --addons </dev/null >>"$LOG" 2>&1; then
   ok "t-launcher full + add-ons: $(ls "$HOME/bin" 2>/dev/null | grep -xE 'dropwatch|cardkey|netkey|offset|tdoctor|clipkey|talk|sukey|cleankey|recentkey|storekey|boxkey' | tr '\n' ' ')"
 else
   miss "t-launcher (install failed; see ~/restore.log)"
 fi
 rm -f "$f"
+if [ -x "$PREFIX/bin/t-launcher" ]; then
+  [ "$(bash "$PREFIX/bin/t-launcher" --dev status 2>/dev/null)" = on ] \
+    || bash "$PREFIX/bin/t-launcher" --dev on </dev/null >>"$LOG" 2>&1
+  if [ "$(bash "$PREFIX/bin/t-launcher" --dev status 2>/dev/null)" = on ]; then ok "t-launcher dev mode is on"
+  else miss "Dev mode (run: t-launcher --dev on)"; fi
+fi
 
 # ---------------------------------------------------------------- 7b. Cardputer flasher page
 say "Cardputer flasher page"
