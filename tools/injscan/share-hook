@@ -1,0 +1,34 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# injscan share hook
+# Android: Share -> Termux. A shared link runs ~/bin/termux-url-opener, a
+# shared file (or plain text, which Termux saves as a file) runs
+# ~/bin/termux-file-editor after you tap Edit. Both are this script.
+# It scans first. If something else handled shares before (like
+# t-launcher's inbox), it offers to hand the item on to it afterwards.
+# Turn it off and put the old handler back:  injscan-share off
+export PATH="$HOME/bin:${PREFIX:-/data/data/com.termux/files/usr}/bin:$PATH"
+me="$(basename "$0")"
+prev="$HOME/.injscan/prev/$me"
+item="${1:-}"
+
+clear
+if [ -z "$item" ]; then
+  echo "Nothing was shared."
+else
+  echo "Checking what you shared for hidden AI tricks..."
+  echo
+  injscan "$item"   # only reads it; never opens or runs it
+fi
+
+echo
+if [ -x "$prev" ]; then
+  printf 'Enter = also open it the usual way · any other key = done '
+  read -rsn1 k
+  echo
+  [ -z "$k" ] && exec "$prev" "$@"
+else
+  [ "$me" = termux-file-editor ] && [ -n "$item" ] && echo "The file is saved at ${item/#$HOME/~}"
+  printf 'Press any key to close '
+  read -rsn1 _
+  echo
+fi

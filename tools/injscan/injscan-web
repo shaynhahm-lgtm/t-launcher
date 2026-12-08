@@ -1,0 +1,27 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# injscan-web        start the scanner page (if needed) and open it
+# injscan-web stop   stop it
+# The page only works on this phone: it listens on 127.0.0.1 only.
+PORT="${INJSCAN_PORT:-8091}"
+URL="http://127.0.0.1:$PORT/"
+WEB="$HOME/.injscan/web.py"
+LOG="$HOME/.injscan/web.log"
+
+running() { curl -fs --max-time 2 "${URL}ping" 2>/dev/null | grep -q injscan-web; }
+
+case "${1:-}" in
+  stop)
+    pkill -f "$WEB" 2>/dev/null && echo "Scanner page stopped." || echo "It wasn't running."
+    exit 0 ;;
+esac
+
+if ! running; then
+  [ -f "$WEB" ] || { echo "Missing $WEB. Run the injscan install line again."; exit 1; }
+  nohup python3 "$WEB" >"$LOG" 2>&1 &
+  for _ in 1 2 3 4 5 6 7 8 9 10; do running && break; sleep 0.5; done
+  running || { echo "The page didn't start. Last lines of $LOG:"; tail -5 "$LOG"; exit 1; }
+fi
+echo "Scanner page is running: $URL"
+echo "It keeps running in the background. Stop it with: injscan-web stop"
+[ -z "${INJSCAN_NO_OPEN:-}" ] && command -v termux-open-url >/dev/null 2>&1 && termux-open-url "$URL"
+exit 0

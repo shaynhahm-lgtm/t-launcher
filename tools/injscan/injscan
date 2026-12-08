@@ -18,6 +18,7 @@
 #   cat FILE | injscan      scan whatever you pipe in
 #   injscan --demo          scan the three practice samples
 #   injscan --rules         list what it looks for
+#   injscan --json FILE     same scan, as JSON (the scanner page uses this)
 #
 # Exit code: 0 = clean, 1 = found something, 2 = could not read it.
 # It only uses Python's built-in parts, nothing extra to install.
@@ -32,7 +33,8 @@ import unicodedata
 import urllib.request
 from html.parser import HTMLParser
 
-VERSION = "1.0"
+VERSION = "1.1"
+import json
 MAX_BYTES = 5_000_000  # never read more than 5 MB
 
 # ---------------------------------------------------------------- colors
@@ -380,7 +382,12 @@ def read_source(src):
     return src, data.decode("utf-8", errors="replace")
 
 
-def print_report(label, report):
+def looks_binary(text):
+    """Photos, PDFs and apps have zero bytes in them; text never does."""
+    return "\x00" in text[:8192]
+
+
+def visible_hits(report):
     # If an HTML rule already explains a line, skip the plain
     # "order-to-ai" hit there so each trick shows up once.
     hits = [h for h in set(report.hits)
@@ -388,6 +395,25 @@ def print_report(label, report):
     hits.sort(key=lambda h: (h[0], h[1]))
     strong = [h for h in hits if not h[4]]
     weak = [h for h in hits if h[4]]
+    return strong, weak
+
+
+def json_result(label, report=None, status=None, error=""):
+    """One scan as plain data, for the scanner page."""
+    if report is None:
+        return {"source": show_safe(label, 200), "verdict": status,
+                "message": show_safe(error, 200), "hits": []}
+    strong, weak = visible_hits(report)
+    verdict = "suspicious" if strong else ("check" if weak else "clean")
+    return {"source": show_safe(label, 200), "verdict": verdict,
+            "hits": [{"line": h[0], "rule": h[1], "snippet": show_safe(h[2], 160),
+                      "detail": show_safe(h[3], 160), "weak": h[4]}
+                     for h in strong + weak]}
+
+
+def print_report(label, report):
+    strong, weak = visible_hits(report)
+    hits = strong + weak
     if len(label) > 50 and not label.startswith("http"):
         label = os.path.basename(label)
     print(cyan("Scanning: ") + show_safe(label, 60))
@@ -429,6 +455,10 @@ def main(argv):
     if "--no-color" in args:
         USE_COLOR = False
         args.remove("--no-color")
+    args = [a for a in args if a != "--"]
+    as_json = "--json" in args
+    if as_json:
+        args.remove("--json")
     if not args and not sys.stdin.isatty():
         args = ["-"]
     if not args or args[0] in ("-h", "--help", "help"):
@@ -457,18 +487,38 @@ def main(argv):
                   "the other two hide tricks.\n"))
 
     found_any = False
+    results = []
     for src in args:
         try:
             label, text = read_source(src)
         except Exception as err:
+            if as_json:
+                results.append(json_result(src, status="error", error=str(err)))
+                continue
             print(red("Could not read ") + show_safe(src, 60) + ": " + show_safe(str(err), 80))
             return 2
+        if looks_binary(text):
+            note = "Not text (like a photo, PDF or app), so there's nothing to scan."
+            if as_json:
+                results.append(json_result(label, status="skipped", error=note))
+            else:
+                print(cyan("Scanning: ") + show_safe(os.path.basename(label) if len(label) > 50 else label, 60))
+                print(yellow("  SKIPPED") + "  " + note + "\n")
+            continue
         report = Report()
         scan_text(text, report)
-        found_any |= print_report(label, report)
-        print()
+        if as_json:
+            r = json_result(label, report)
+            results.append(r)
+            found_any |= r["verdict"] != "clean"
+        else:
+            found_any |= print_report(label, report)
+            print()
+    if as_json:
+        print(json.dumps({"version": VERSION, "results": results}))
+        if any(r["verdict"] == "error" for r in results) and not found_any:
+            return 2
     return 1 if found_any else 0
-
 
 if __name__ == "__main__":
     try:

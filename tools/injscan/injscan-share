@@ -1,0 +1,53 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# injscan-share on | off | status
+# on  = Share -> Termux scans links and files with injscan first.
+#       A handler you already had is kept in ~/.injscan/prev and still
+#       runs after the scan if you press Enter.
+# off = take injscan out and put your old handler back.
+MARK="# injscan share hook"
+SRC="$HOME/.injscan/share-hook"
+PREV="$HOME/.injscan/prev"
+HOOKS="termux-url-opener termux-file-editor"
+
+state() { # state NAME -> ours | other | none
+  local f="$HOME/bin/$1"
+  if [ -f "$f" ] && grep -q "$MARK" "$f" 2>/dev/null; then echo ours
+  elif [ -e "$f" ] || [ -L "$f" ]; then echo other
+  else echo none; fi
+}
+
+on() {
+  [ -f "$SRC" ] || { echo "Missing $SRC. Run the injscan install line again."; exit 1; }
+  mkdir -p "$HOME/bin" "$PREV"
+  for h in $HOOKS; do
+    case "$(state "$h")" in
+      other)
+        # Keep the old one: a dated backup, plus the copy the hook hands on to.
+        cp -P -- "$HOME/bin/$h" "$PREV/$h.$(date +%Y%m%d-%H%M%S)" &&
+        mv -f -- "$HOME/bin/$h" "$PREV/$h" || { echo "Couldn't back up $h, so it was left alone."; continue; }
+        echo "Kept your old $h; it still runs after the scan." ;;
+    esac
+    cp -- "$SRC" "$HOME/bin/$h" && chmod +x "$HOME/bin/$h"
+  done
+  echo "Share to scan is on. In any app: Share -> Termux (tap Edit for files)."
+}
+
+off() {
+  for h in $HOOKS; do
+    [ "$(state "$h")" = ours ] || continue
+    rm -f -- "$HOME/bin/$h"
+    if [ -e "$PREV/$h" ]; then mv -f -- "$PREV/$h" "$HOME/bin/$h" && echo "Put back your old $h."; fi
+  done
+  echo "Share to scan is off."
+}
+
+case "${1:-status}" in
+  on) on ;;
+  off) off ;;
+  status|*) for h in $HOOKS; do
+              s="$(state "$h")"
+              case "$s" in ours) s="injscan" ;; other) s="something else" ;; none) s="nothing" ;; esac
+              [ -e "$PREV/$h" ] && [ "$s" = injscan ] && s="injscan, then your old one"
+              echo "$h: $s"
+            done ;;
+esac

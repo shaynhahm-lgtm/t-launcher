@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0d1117">
+<title>injscan</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#30363d; --text:#e6edf3; --dim:#8b949e;
+          --red:#ff6b6b; --yellow:#e3b341; --green:#3fb950; --blue:#58a6ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width:760px; margin:0 auto; padding:16px 14px 60px; }
+  h1 { font-size:22px; margin:4px 0 2px; }
+  .sub { color:var(--dim); margin:0 0 14px; font-size:14px; }
+  #drop { position:relative; }
+  textarea { width:100%; min-height:200px; resize:vertical; background:var(--panel); color:var(--text);
+             border:2px dashed var(--line); border-radius:12px; padding:12px; font:14px/1.4 ui-monospace, monospace; }
+  #drop.over textarea { border-color:var(--blue); background:#0f1d2e; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; margin:10px 0; }
+  button, .pick { background:#21262d; color:var(--text); border:1px solid var(--line); border-radius:10px;
+                  padding:11px 14px; font-size:15px; cursor:pointer; }
+  button.go { background:#1f6feb; border-color:#1f6feb; font-weight:600; }
+  button:active, .pick:active { transform:scale(.97); }
+  input[type=url] { flex:1 1 220px; background:var(--panel); color:var(--text); border:1px solid var(--line);
+                    border-radius:10px; padding:11px 12px; font-size:15px; }
+  input[type=file] { display:none; }
+  #status { color:var(--dim); min-height:22px; font-size:14px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:12px; margin:12px 0; overflow:hidden; }
+  .head { padding:10px 12px; display:flex; gap:10px; align-items:baseline; flex-wrap:wrap; }
+  .verdict { font-weight:700; letter-spacing:.5px; }
+  .suspicious .verdict { color:var(--red); }  .check .verdict { color:var(--yellow); }
+  .clean .verdict { color:var(--green); }     .skipped .verdict, .error .verdict { color:var(--dim); }
+  .suspicious { border-left:5px solid var(--red); } .check { border-left:5px solid var(--yellow); }
+  .clean { border-left:5px solid var(--green); }
+  .src { color:var(--dim); font-size:13px; word-break:break-all; }
+  .hit { border-top:1px solid var(--line); padding:9px 12px; }
+  .rule { font-weight:600; color:var(--red); } .weak .rule { color:var(--yellow); }
+  .line { color:var(--dim); font-size:13px; margin-right:6px; }
+  .detail { color:var(--dim); font-size:13px; }
+  .snip { font:13px/1.4 ui-monospace, monospace; background:#0b0f14; border-radius:6px; padding:6px 8px;
+          margin-top:5px; word-break:break-word; white-space:pre-wrap; }
+  .msg { padding:0 12px 10px; color:var(--dim); font-size:14px; }
+  details { color:var(--dim); font-size:14px; margin-top:24px; }
+  details li { margin:3px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>injscan</h1>
+  <p class="sub">Finds hidden orders aimed at an AI. Paste, drop or pick something. It's only read, never opened or run.</p>
+
+  <div id="drop">
+    <textarea id="text" placeholder="Paste an email, a page or any text here, or drop files on this box"></textarea>
+  </div>
+  <div class="row">
+    <button class="go" id="scanText">Scan text</button>
+    <button id="paste">Paste from clipboard</button>
+    <label class="pick" for="files">Pick files</label>
+    <input type="file" id="files" multiple>
+    <button id="clear">Clear</button>
+  </div>
+  <div class="row">
+    <input type="url" id="url" placeholder="https://… a link to check" inputmode="url" autocomplete="off">
+    <button class="go" id="scanUrl">Scan link</button>
+  </div>
+  <div id="status"></div>
+  <div id="results"></div>
+
+  <details>
+    <summary>What do the colors mean?</summary>
+    <ul>
+      <li><b style="color:var(--red)">Suspicious</b>: something is giving orders to an AI, or hiding text.</li>
+      <li><b style="color:var(--yellow)">Check</b>: weaker signs that normal writing has too (like "send the file").</li>
+      <li><b style="color:var(--green)">Clean</b>: nothing found. That's a good sign, not a promise.</li>
+    </ul>
+  </details>
+</main>
+<script>
+// Everything the scanner sends back is put on the page as plain text
+// (textContent), never as page code, so a nasty file can't run here.
+const $ = id => document.getElementById(id);
+const MAX = 5 * 1024 * 1024;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function show(result) {
+  const v = result.verdict || "error";
+  const card = el("div", "card " + v);
+  const head = el("div", "head");
+  const words = { suspicious: "SUSPICIOUS", check: "CHECK", clean: "CLEAN", skipped: "SKIPPED", error: "COULDN'T SCAN" };
+  head.append(el("span", "verdict", words[v] || v.toUpperCase()));
+  const strong = (result.hits || []).filter(h => !h.weak).length;
+  const weak = (result.hits || []).length - strong;
+  if (v === "suspicious" || v === "check")
+    head.append(el("span", "", strong + " hit(s)" + (weak ? ", " + weak + " weaker" : "")));
+  head.append(el("span", "src", result.source || ""));
+  card.append(head);
+  if (result.message) card.append(el("div", "msg", result.message));
+  if (v === "clean") card.append(el("div", "msg", "Nothing found."));
+  for (const h of result.hits || []) {
+    const row = el("div", "hit" + (h.weak ? " weak" : ""));
+    row.append(el("span", "line", h.line ? "line " + h.line : "file"));
+    row.append(el("span", "rule", h.rule));
+    if (h.detail) { row.append(el("span", "", "  ")); row.append(el("span", "detail", h.detail)); }
+    row.append(el("div", "snip", h.snippet || ""));
+    card.append(row);
+  }
+  $("results").prepend(card);
+}
+
+async function scan(body, label) {
+  $("status").textContent = "Scanning " + label + "…";
+  try {
+    const r = await fetch("/scan", { method: "POST", headers: { "Content-Type": "application/json" },
+                                     body: JSON.stringify(body) });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || ("error " + r.status));
+    (data.results || []).forEach(show);
+    $("status").textContent = "";
+  } catch (err) {
+    $("status").textContent = "Couldn't scan: " + err.message +
+      (String(err.message).includes("fetch") ? " (is injscan-web still running in Termux?)" : "");
+  }
+}
+
+function scanFiles(list) {
+  for (const f of list) {
+    if (f.size > MAX) { show({ verdict: "skipped", source: f.name, message: "Over 5 MB, so it was skipped." }); continue; }
+    const reader = new FileReader();
+    reader.onload = () => scan({ text: reader.result, name: f.name }, f.name);
+    reader.onerror = () => show({ verdict: "error", source: f.name, message: "Couldn't read that file." });
+    reader.readAsText(f);
+  }
+}
+
+$("scanText").onclick = () => {
+  const t = $("text").value;
+  if (!t.trim()) { $("status").textContent = "Paste or type something first."; return; }
+  scan({ text: t, name: "pasted text" }, "pasted text");
+};
+$("scanUrl").onclick = () => {
+  const u = $("url").value.trim();
+  if (!/^https?:\/\//i.test(u)) { $("status").textContent = "Links start with https://"; return; }
+  scan({ url: u }, "the link");
+};
+$("url").addEventListener("keydown", e => { if (e.key === "Enter") $("scanUrl").click(); });
+$("paste").onclick = async () => {
+  try { $("text").value = await navigator.clipboard.readText(); $("scanText").click(); }
+  catch { $("status").textContent = "The browser blocked reading the clipboard. Long-press the box and tap Paste instead."; }
+};
+$("clear").onclick = () => { $("text").value = ""; $("url").value = ""; $("results").textContent = ""; $("status").textContent = ""; };
+$("files").onchange = e => { scanFiles(e.target.files); e.target.value = ""; };
+
+// Drag and drop files (works in DeX, on tablets and on a computer).
+const drop = $("drop");
+["dragenter", "dragover"].forEach(t => document.addEventListener(t, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(t => document.addEventListener(t, e => { e.preventDefault(); drop.classList.remove("over"); }));
+document.addEventListener("drop", e => {
+  if (e.dataTransfer.files.length) return scanFiles(e.dataTransfer.files);
+  const t = e.dataTransfer.getData("text/plain");
+  if (t) { $("text").value = t; $("scanText").click(); }
+});
+</script>
+</body>
+</html>
