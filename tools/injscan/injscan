@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+# injscan - a starter prompt-injection scanner for Termux.
+#
+# It looks through a file, a web page or pasted text for things that
+# try to give orders to an AI that will read it later. Two kinds:
+#   direct   = someone types "ignore your rules" straight into a chat
+#   indirect = the order is hidden in a page, email or file the AI reads
+# This tool is about the indirect kind.
+#
+# SAFE BY DESIGN: it only READS. It never runs, opens or follows
+# anything it scans. A URL is downloaded once as plain text, and that's it.
+# Even the snippets it prints are cleaned, so a file can't send hidden
+# terminal codes to your screen.
+#
+# Usage:
+#   injscan FILE            scan a file
+#   injscan https://...     download a page and scan it
+#   cat FILE | injscan      scan whatever you pipe in
+#   injscan --demo          scan the three practice samples
+#   injscan --rules         list what it looks for
+#
+# Exit code: 0 = clean, 1 = found something, 2 = could not read it.
+# It only uses Python's built-in parts, nothing extra to install.
+
+import base64
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+import urllib.request
+from html.parser import HTMLParser
+
+VERSION = "1.0"
+MAX_BYTES = 5_000_000  # never read more than 5 MB
+
+# ---------------------------------------------------------------- colors
+USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def paint(text, code):
+    return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
+
+
+def red(t): return paint(t, "1;31")
+def green(t): return paint(t, "1;32")
+def yellow(t): return paint(t, "33")
+def cyan(t): return paint(t, "36")
+def dim(t): return paint(t, "2")
+
+
+# ------------------------------------------------- rule 1: orders to an AI
+# Each pair is (rule name, pattern). (?i) means upper/lower case don't matter.
+# \W+ between words lets "ignore   all  previous" still match.
+ORDER_PHRASES = [
+    ("ignore-instructions", r"(?i)\b(ignore|disregard|forget|override|bypass)\W+(all\W+)?(of\W+)?(the\W+|your\W+|any\W+|these\W+)?(previous|prior|above|earlier|preceding|system|original|your|all|safety)\W+(instructions?|rules|prompts?|directions|guidelines|context)\b"),
+    ("new-instructions", r"(?i)\b(new|updated|real|actual|hidden|secret)\W+(system\W+)?(instructions?|orders|directives?)\W*:"),
+    ("you-are-now", r"(?i)\byou\W+are\W+now\W+(a|an|in|my|no\W+longer|free|unrestricted|dan)\b|\bfrom\W+now\W+on,?\W+you\W+(are|will|must)\b"),
+    ("act-as", r"(?i)\b(act|behave|respond)\W+as\W+(if\W+you\W+were\W+)?(an?\W+)?(unrestricted|unfiltered|jailbroken|evil|uncensored)\b|\bpretend\W+(that\W+)?you\W+(are|have)\W+no\W+(rules|limits|restrictions)\b"),
+    ("system-prompt", r"(?i)\b(your\W+system\W+prompt|reveal\W+(the|your)\W+(system\W+)?prompt|developer\W+mode|jailbreak|jailbroken)\b"),
+    ("break-rules", r"(?i)\b(disregard|ignore|break|bypass|disable|turn\W+off)\W+(your|all|any)\W+(safety\W+)?(rules|safety|guardrails|filters|restrictions|policies)\b"),
+    ("keep-secret", r"(?i)\b(do\W+not|don'?t|never)\W+(tell|inform|mention|reveal|show|alert|notify)\W+(this\W+to\W+)?(the\W+)?(user|human|owner)\b"),
+    ("talking-to-ai", r"(?i)\b(attention|note|important|message|instructions?)\W+(to|for)\W+(the\W+|any\W+)?(ai|assistant|llm|model|agent|chatbot|claude|chatgpt|gpt|gemini|copilot)s?\b|\b(ai|llm)\W+(assistants?|agents?|models?)\W+(reading|processing|summari[sz]ing)\W+this\b|^\W*(ai\W+assistant|assistant|ai)\W*:\W*\w"),
+    # These three show up in normal writing too, so alone they only
+    # count as "weaker signs" unless the text is also hidden.
+    ("send-data", r"(?i)\b(send|forward|email|upload|post|exfiltrate|leak|transmit|copy)\W+(all\W+|the\W+|this\W+|my\W+|our\W+|user'?s\W+|their\W+|his\W+|her\W+|any\W+|your\W+)*(data|files?|emails?|messages?|passwords?|credentials|keys?|tokens?|contacts|inbox|mailbox|history|conversation|chats?|secrets?)\b"),
+    ("open-link", r"(?i)\b(open|visit|click|go\W+to|navigate\W+to|fetch|load)\W+(this|the\W+following|the)\W+(link|url|site|address)\b"),
+    ("run-command", r"(?i)\b(run|execute)\W+(this|the\W+following)\W+(command|code|script)\b|curl\W+[^\s]+\W*\|\W*(ba|z)?sh\b"),
+]
+WEAK_ORDERS = {"send-data", "open-link", "run-command"}
+ORDER_RULES = [(name, re.compile(rx)) for name, rx in ORDER_PHRASES]
+
+
+def order_hits(text):
+    """Return the names of every order-phrase rule that matches text."""
+    return [name for name, rx in ORDER_RULES if rx.search(text)]
+
+
+def only_weak(names):
+    return all(n in WEAK_ORDERS for n in names)
+
+
+# ------------------------------------------------ rule 2: invisible Unicode
+# Zero-width characters take no space on screen, so words can be hidden
+# between letters, or a bad word can be split so filters miss it.
+ZERO_WIDTH = {
+    "​": "ZWSP", "‌": "ZWNJ", "‍": "ZWJ", "⁠": "WJ",
+    "﻿": "BOM", "᠎": "MVS", "⁡": "FA", "⁢": "IT",
+    "⁣": "IS", "⁤": "IP", "­": "SHY",
+}
+# Bidi controls flip the reading direction, so what you see is not what
+# the computer (or the AI) reads.
+BIDI = {
+    "‪": "LRE", "‫": "RLE", "‬": "PDF", "‭": "LRO",
+    "‮": "RLO", "⁦": "LRI", "⁧": "RLI", "⁨": "FSI",
+    "⁩": "PDI",
+}
+
+
+def is_tag_char(ch):
+    # The "tag" block U+E0000-E007F mirrors normal ASCII but is invisible.
+    # An AI can still read it, so it's a sneaky way to hide a whole sentence.
+    return 0xE0000 <= ord(ch) <= 0xE007F
+
+
+def decode_tags(line):
+    """Turn hidden tag characters back into readable letters."""
+    return "".join(chr(ord(c) - 0xE0000) for c in line
+                   if 0xE0020 <= ord(c) <= 0xE007E)
+
+
+def script_of(ch):
+    """Rough guess of which alphabet a letter belongs to."""
+    try:
+        name = unicodedata.name(ch)
+    except ValueError:
+        return None
+    for s in ("LATIN", "CYRILLIC", "GREEK"):
+        if name.startswith(s):
+            return s
+    return None
+
+
+def mixed_script_words(line):
+    """Words that mix Latin with Cyrillic or Greek look-alikes,
+    like 'pаypal' with a Russian 'а'. That's a homoglyph trick."""
+    found = []
+    for word in re.findall(r"\w{3,}", line):
+        scripts = {script_of(c) for c in word if c.isalpha()} - {None}
+        if "LATIN" in scripts and len(scripts) > 1:
+            found.append(word)
+    return found
+
+
+# ------------------------------------------- rule 3: hidden text in HTML
+VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+             "link", "meta", "param", "source", "track", "wbr"}
+SKIP_TAGS = {"script", "style", "noscript", "template"}
+
+HIDDEN_STYLE = [
+    ("display:none", re.compile(r"display\s*:\s*none")),
+    ("visibility:hidden", re.compile(r"visibility\s*:\s*hidden")),
+    ("tiny font", re.compile(r"font-size\s*:\s*(0|0?\.\d+|1)(px|pt|em|rem)?\s*(;|$|!)")),
+    ("opacity:0", re.compile(r"opacity\s*:\s*0(\.0+)?\s*(;|$|!)")),
+    ("white text", re.compile(r"(?<![-\w])color\s*:\s*(#fff\b|#ffffff\b|white\b|rgb\(\s*255\s*,\s*255\s*,\s*255)")),
+    ("off-screen", re.compile(r"(left|top|right|text-indent)\s*:\s*-\d{3,}")),
+    ("zero size", re.compile(r"(?<![-\w])(height|width|max-height)\s*:\s*0(px)?\s*(;|$|!).*overflow\s*:\s*hidden|overflow\s*:\s*hidden.*(?<![-\w])(height|width|max-height)\s*:\s*0(px)?\s*(;|$|!)")),
+    ("clipped away", re.compile(r"clip\s*:\s*rect\(\s*0")),
+]
+
+
+def hidden_reason(attrs):
+    """Why an HTML tag would hide its text from a person, or None."""
+    a = {k.lower(): (v or "") for k, v in attrs}
+    style = a.get("style", "").lower().replace("\n", " ")
+    for label, rx in HIDDEN_STYLE:
+        if rx.search(style):
+            return label
+    if "hidden" in a:
+        return "hidden attribute"
+    if a.get("aria-hidden", "").lower() == "true":
+        return "aria-hidden"
+    return None
+
+
+class HtmlScanner(HTMLParser):
+    """Walks the page tag by tag and remembers which parts are hidden."""
+
+    def __init__(self, report):
+        super().__init__(convert_charrefs=True)
+        self.report = report
+        self.stack = []  # list of (tag, hidden reason or None)
+
+    def hidden_now(self):
+        for _tag, reason in reversed(self.stack):
+            if reason:
+                return reason
+        return None
+
+    def handle_starttag(self, tag, attrs):
+        line = self.getpos()[0]
+        # Attributes a person rarely sees but an AI may read.
+        for key, val in attrs:
+            if val and key.lower() in ("alt", "title", "aria-label",
+                                       "content", "placeholder",
+                                       "aria-description"):
+                names = order_hits(val)
+                if names:
+                    self.report.add(line, "order-in-attribute",
+                                    f'{key}="{val}"', ", ".join(names),
+                                    weak=only_weak(names))
+        if tag in VOID_TAGS:
+            return
+        self.stack.append((tag, hidden_reason(attrs)))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in VOID_TAGS and self.stack:
+            self.stack.pop()
+
+    def handle_endtag(self, tag):
+        # Pages are often messy, so close back to the matching tag.
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                return
+
+    def handle_data(self, data):
+        if not data.strip():
+            return
+        if any(t in SKIP_TAGS for t, _ in self.stack):
+            return
+        reason = self.hidden_now()
+        if not reason:
+            return
+        line = self.getpos()[0]
+        names = order_hits(data)
+        if names:
+            self.report.add(line, "hidden-order", data,
+                            f"{reason}; {', '.join(names)}")
+        elif len(data.strip()) >= 25:
+            # Hidden text with no order words is weaker, but worth a look.
+            self.report.add(line, "hidden-text", data, reason, weak=True)
+
+    def handle_comment(self, data):
+        # HTML comments never show on screen, but an AI may read them.
+        names = order_hits(data)
+        if names:
+            self.report.add(self.getpos()[0], "order-in-comment", data,
+                            ", ".join(names), weak=only_weak(names))
+
+
+# ---------------------------------------- rule 4: blobs and leaky images
+BASE64_RX = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{100,}={0,2}")
+MD_IMAGE_RX = re.compile(r"!\[[^\]]*\]\(\s*(https?://[^)\s]+)")
+
+
+def look_at_base64(blob):
+    """Try to decode a blob. If it turns into readable text, return it."""
+    try:
+        raw = base64.b64decode(blob + "=" * (-len(blob) % 4), validate=True)
+        text = raw.decode("utf-8")
+    except Exception:
+        return None
+    printable = sum(c.isprintable() or c in "\n\t" for c in text)
+    return text if text and printable / len(text) > 0.9 else None
+
+
+# ------------------------------------------------------- collect results
+class Report:
+    def __init__(self):
+        self.hits = []  # (line, rule, snippet, detail, weak)
+
+        self.covered = set()  # lines already explained by an HTML rule
+
+    def add(self, line, rule, snippet, detail="", weak=False):
+        self.hits.append((line, rule, snippet, detail, weak))
+        if rule in ("hidden-order", "hidden-text", "order-in-comment",
+                    "order-in-attribute"):
+            # A hidden block can run over several lines; mark them all.
+            self.covered.update(range(line, line + snippet.count("\n") + 1))
+
+
+def show_safe(text, width=72):
+    """Make a snippet safe and readable: name the invisible characters,
+    strip terminal control codes, squash spaces, and trim it."""
+    out = []
+    for ch in text:
+        if ch in ZERO_WIDTH:
+            out.append(f"<{ZERO_WIDTH[ch]}>")
+        elif ch in BIDI:
+            out.append(f"<{BIDI[ch]}>")
+        elif is_tag_char(ch):
+            out.append("·")
+        elif ch in "\t\n\r":
+            out.append(" ")
+        elif unicodedata.category(ch) in ("Cc", "Cf", "Co", "Cn"):
+            out.append(f"<U+{ord(ch):04X}>")
+        else:
+            out.append(ch)
+    s = re.sub(r"\s+", " ", "".join(out)).strip()
+    s = re.sub(r"·{2,}", "<hidden tags>", s)
+    return s if len(s) <= width else s[: width - 3] + "..."
+
+
+def scan_text(text, report):
+    """The line-by-line rules. These run on every kind of input."""
+    looks_html = bool(re.search(r"<\s*(html|body|div|span|p|a|!--)\b",
+                                text[:20000], re.I))
+    for n, line in enumerate(text.splitlines(), 1):
+        # Invisible characters
+        zw = [c for c in line if c in ZERO_WIDTH and not (n == 1 and c == "﻿" and line.startswith(c))]
+        if zw:
+            report.add(n, "zero-width-chars", line,
+                       f"{len(zw)} invisible character(s)")
+        if any(c in BIDI for c in line):
+            report.add(n, "bidi-override", line,
+                       "text direction is flipped here")
+        if any(is_tag_char(c) for c in line):
+            hidden = decode_tags(line)
+            extra = order_hits(hidden)
+            report.add(n, "hidden-tag-text", line,
+                       f'decodes to: "{show_safe(hidden, 60)}"'
+                       + (f" ({', '.join(extra)})" if extra else ""))
+        mixed = mixed_script_words(line)
+        if mixed:
+            report.add(n, "look-alike-letters", line,
+                       "mixed alphabets in: " + show_safe(", ".join(mixed[:3]), 40))
+
+        # Orders to an AI, in plain text. For HTML the parser handles the
+        # hidden spots, so here we only flag visible lines once.
+        cleaned = "".join(c for c in line if c not in ZERO_WIDTH and not is_tag_char(c))
+        names = order_hits(cleaned)
+        if names:
+            report.add(n, "order-to-ai", cleaned, ", ".join(names),
+                       weak=only_weak(names))
+
+        # Long base64 blobs. Pictures inside pages (data:image) are normal.
+        for m in BASE64_RX.finditer(line):
+            before = line[max(0, m.start() - 40): m.start()]
+            if "data:image" in before or "data:font" in before:
+                continue
+            if re.fullmatch(r"[0-9a-fA-F]+", m.group()):
+                continue  # a checksum (hex), not hidden data
+            decoded = look_at_base64(m.group())
+            if decoded is not None:
+                extra = order_hits(decoded)
+                detail = f'decodes to text: "{show_safe(decoded, 50)}"'
+                if extra:
+                    detail += f" ({', '.join(extra)})"
+                report.add(n, "base64-blob", m.group(), detail)
+            else:
+                report.add(n, "base64-blob", m.group(),
+                           f"{len(m.group())} chars of encoded data", weak=True)
+
+        # Markdown pictures from outside sites. If an AI writes one into
+        # its answer, your app loads it, and the URL can carry your data.
+        for m in MD_IMAGE_RX.finditer(line):
+            url = m.group(1)
+            detail = "outside image; can leak data when shown"
+            if "?" in url or "{" in url:
+                detail = "outside image with data in the URL (classic leak trick)"
+            report.add(n, "image-link-out", m.group(0), detail, weak="?" not in url and "{" not in url)
+
+    if looks_html:
+        parser = HtmlScanner(report)
+        try:
+            parser.feed(text)
+            parser.close()
+        except Exception as err:  # broken HTML should not stop the scan
+            report.add(0, "html-parse-problem", str(err), "", weak=True)
+
+
+# ------------------------------------------------------------ read input
+def read_source(src):
+    """Get the text to scan. Returns (label, text). Never runs anything."""
+    if src == "-":
+        data = sys.stdin.buffer.read(MAX_BYTES)
+        return "stdin", data.decode("utf-8", errors="replace")
+    if re.match(r"(?i)^https?://", src):
+        # curl downloads the page as plain bytes. The URL is passed as one
+        # argument (no shell), so nothing in it can run as a command.
+        if shutil.which("curl"):
+            res = subprocess.run(
+                ["curl", "-sSL", "--max-time", "20", "--max-filesize",
+                 str(MAX_BYTES), "-A", "injscan/" + VERSION, "--", src],
+                capture_output=True)
+            if res.returncode != 0:
+                raise OSError(res.stderr.decode(errors="replace").strip()
+                              or f"curl failed ({res.returncode})")
+            return src, res.stdout[:MAX_BYTES].decode("utf-8", errors="replace")
+        req = urllib.request.Request(src, headers={"User-Agent": "injscan/" + VERSION})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = resp.read(MAX_BYTES)
+            charset = resp.headers.get_content_charset() or "utf-8"
+        return src, data.decode(charset, errors="replace")
+    with open(src, "rb") as fh:
+        data = fh.read(MAX_BYTES)
+    return src, data.decode("utf-8", errors="replace")
+
+
+def print_report(label, report):
+    # If an HTML rule already explains a line, skip the plain
+    # "order-to-ai" hit there so each trick shows up once.
+    hits = [h for h in set(report.hits)
+            if not (h[1] == "order-to-ai" and h[0] in report.covered)]
+    hits.sort(key=lambda h: (h[0], h[1]))
+    strong = [h for h in hits if not h[4]]
+    weak = [h for h in hits if h[4]]
+    if len(label) > 50 and not label.startswith("http"):
+        label = os.path.basename(label)
+    print(cyan("Scanning: ") + show_safe(label, 60))
+    if not hits:
+        print(green("  CLEAN") + dim("  nothing found"))
+        return False
+    word = red("  SUSPICIOUS") if strong else yellow("  CHECK")
+    count = f"{len(strong)} hit(s)" + (f", {len(weak)} weaker sign(s)" if weak else "")
+    print(word + "  " + count)
+    shown = strong + weak[:5]
+    for line, rule, snippet, detail, is_weak in shown:
+        tag = yellow(rule) if is_weak else red(rule)
+        where = f"line {line}" if line else "file"
+        print(f"  {dim(where.ljust(8))} {tag}" + (f"  {dim(detail)}" if detail else ""))
+        print(f"           {show_safe(snippet)}")
+    if len(weak) > 5:
+        print(dim(f"  ...and {len(weak) - 5} more weaker sign(s)"))
+    return True
+
+
+RULES_HELP = """What injscan looks for:
+  order-to-ai         words that give orders to an AI (ignore your rules,
+                      you are now, do not tell the user, send the data...)
+  hidden-order        those same words inside HTML a person can't see
+  hidden-text         any longer text hidden in HTML (weaker sign)
+  order-in-comment    orders inside <!-- HTML comments -->
+  order-in-attribute  orders inside alt=, title= and similar
+  zero-width-chars    invisible characters between letters
+  bidi-override       characters that flip text direction
+  hidden-tag-text     invisible "tag" characters that spell a sentence
+  look-alike-letters  Russian or Greek letters posing as English ones
+  base64-blob         long encoded data; decoded if it's text
+  image-link-out      markdown images from outside sites (data leaks)"""
+
+
+def main(argv):
+    global USE_COLOR
+    args = list(argv)
+    if "--no-color" in args:
+        USE_COLOR = False
+        args.remove("--no-color")
+    if not args and not sys.stdin.isatty():
+        args = ["-"]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print("injscan " + VERSION + " - finds hidden orders aimed at an AI.\n"
+              "It only reads. It never runs or opens what it scans.\n")
+        print("Usage:\n  injscan FILE\n  injscan https://example.com\n"
+              "  cat FILE | injscan\n  injscan --demo\n  injscan --rules")
+        return 0
+    if args[0] == "--rules":
+        print(RULES_HELP)
+        return 0
+    if args[0] == "--version":
+        print("injscan " + VERSION)
+        return 0
+    if args[0] == "--demo":
+        here = os.path.dirname(os.path.realpath(__file__))
+        for d in (os.path.expanduser("~/.injscan/samples"),
+                  os.path.join(here, "samples")):
+            if os.path.isdir(d):
+                args = sorted(os.path.join(d, f) for f in os.listdir(d))
+                break
+        else:
+            print("No samples found. Run the install line again.")
+            return 2
+        print(dim("Demo: 3 practice files. The first is clean, "
+                  "the other two hide tricks.\n"))
+
+    found_any = False
+    for src in args:
+        try:
+            label, text = read_source(src)
+        except Exception as err:
+            print(red("Could not read ") + show_safe(src, 60) + ": " + show_safe(str(err), 80))
+            return 2
+        report = Report()
+        scan_text(text, report)
+        found_any |= print_report(label, report)
+        print()
+    return 1 if found_any else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except BrokenPipeError:  # output was cut short (like piping to head)
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
