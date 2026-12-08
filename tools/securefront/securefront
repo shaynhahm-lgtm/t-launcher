@@ -1,0 +1,967 @@
+#!/usr/bin/env python3
+"""Secure Front - a look-only security kit for Termux.
+
+  securefront            menu
+  securefront check      phone privacy check (looks for spyware-type powers)
+  securefront demo       same check on a made-up sample phone, to see what flags look like
+  securefront last       show the last saved report
+  securefront update     refresh the known-spyware name list
+  securefront inj ...    run injscan (hidden AI orders in a file, link or copied text)
+  securefront about      what the check can and can't see
+
+It only looks. It never uninstalls, turns off, revokes or changes anything.
+"""
+
+import datetime
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+VERSION = "1.0"
+HOME = os.path.expanduser("~")
+SF_HOME = os.environ.get("SECUREFRONT_HOME", os.path.join(HOME, ".securefront"))
+IOC_FILE = os.path.join(SF_HOME, "stalkerware-ioc.yaml")
+IOC_URL = "https://raw.githubusercontent.com/AssoEchap/stalkerware-indicators/master/ioc.yaml"
+INJSCAN_INSTALL = "https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/full/tools/injscan/install.sh"
+DOWNLOADS = os.environ.get("SECUREFRONT_DOWNLOADS", os.path.join(HOME, "storage", "downloads"))
+REPORTS = os.path.join(SF_HOME, "reports")
+LAST_APPS = os.path.join(SF_HOME, "apps-last.txt")
+
+# ── colors ────────────────────────────────────────────────────────────────
+if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+    R, G, Y, C, M, D, B, N = ("\033[31m", "\033[32m", "\033[33m", "\033[36m",
+                              "\033[35m", "\033[2m", "\033[1m", "\033[0m")
+else:
+    R = G = Y = C = M = D = B = N = ""
+
+PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
+
+# Store apps. Anything else installed the app by hand (an APK file) or it came over USB/adb.
+STORES = {
+    "com.android.vending": "Play Store",
+    "com.sec.android.app.samsungapps": "Galaxy Store",
+}
+OTHER_STORES = {
+    "org.fdroid.fdroid": "F-Droid", "org.fdroid.basic": "F-Droid",
+    "com.aurora.store": "Aurora Store", "com.machiav3lli.fdroid": "Neo Store",
+    "dev.imranr.obtainium": "Obtainium", "com.amazon.venezia": "Amazon Appstore",
+}
+BY_HAND = {
+    "com.google.android.packageinstaller": "installed from an APK file",
+    "com.android.packageinstaller": "installed from an APK file",
+    "com.samsung.android.packageinstaller": "installed from an APK file",
+    "com.android.shell": "installed over USB / wireless debugging",
+}
+# Your own tools: sideloaded on purpose, so they're shown as FYI, never flagged.
+YOURS = re.compile(r"^(com\.termux(\.[\w.]+)?|moe\.shizuku\.privileged\.api)$")
+
+POWERS = [  # permission -> plain words
+    ("android.permission.RECORD_AUDIO", "mic", "use the microphone"),
+    ("android.permission.CAMERA", "camera", "use the camera"),
+    ("android.permission.ACCESS_BACKGROUND_LOCATION", "bg-location", "track your location even when closed"),
+    ("android.permission.ACCESS_FINE_LOCATION", "location", "see your exact location"),
+    ("android.permission.READ_SMS", "sms", "read your texts"),
+    ("android.permission.RECEIVE_SMS", "sms", "read your texts"),
+    ("android.permission.READ_CALL_LOG", "calls", "read your call history"),
+    ("android.permission.READ_CONTACTS", "contacts", "read your contacts"),
+]
+SPY_POWERS = {"mic", "bg-location", "sms", "calls"}
+APPOPS = {"RECORD_AUDIO": "mic", "CAMERA": "camera", "FINE_LOCATION": "location"}
+
+# Look-only guard: every command passes through here, and anything that could change the phone is refused.
+WRITE_WORDS = re.compile(r"\b(put|delete|uninstall|install|disable|disable-user|enable|revoke|grant|reset|"
+                         r"clear|set|suspend|unsuspend|hide|unhide|force-stop|kill|rm|mv|cp|reboot|"
+                         r"remove-active-admin|set-device-owner|svc|setprop|chmod|dd)\b")
+
+
+# ── small helpers ─────────────────────────────────────────────────────────
+def out(s=""):
+    print(s, flush=True)
+
+
+def plain(s):
+    return re.sub(r"\033\[[0-9;]*m", "", s)
+
+
+def ask(q):
+    try:
+        return input(q)
+    except (EOFError, KeyboardInterrupt):
+        out()
+        return ""
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def age_words(secs):
+    if secs is None:
+        return "?"
+    if secs < 3600:
+        return "%d min ago" % max(1, secs // 60)
+    if secs < 86400:
+        return "%d h ago" % (secs // 3600)
+    return "%d days ago" % (secs // 86400)
+
+
+def dur_secs(txt):
+    """'+1d2h3m4s56ms' / '1h2m' -> seconds."""
+    total, found = 0, False
+    for num, unit in re.findall(r"(\d+)(ms|d|h|m|s)", txt):
+        found = True
+        total += {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0}[unit] * int(num)
+    return total if found else None
+
+
+# ── command runners ───────────────────────────────────────────────────────
+class Runner:
+    """Runs read-only commands, plainly (Termux) or through Shizuku's rish."""
+
+    def __init__(self):
+        self.rish = self._find_rish()
+        self.deep = False
+        self.why_not_deep = ""
+
+    def _find_rish(self):
+        env = os.environ.get("SECUREFRONT_RISH")
+        cands = [env] if env else []
+        cands += [os.path.join(HOME, ".local/share/sukey/rish"), shutil.which("rish") or "",
+                  os.path.join(HOME, "bin/rish")]
+        for c in cands:
+            if c and os.path.isfile(c) and os.access(c, os.X_OK):
+                return c
+        return None
+
+    @staticmethod
+    def _guard(cmd):
+        # Package names (already checked against PKG_RE) are dotted words; take them out first so an
+        # app called com.example.clear can't trip the guard, then look for write verbs.
+        if WRITE_WORDS.search(re.sub(r"[A-Za-z][\w]*(\.[\w$]+)+", " ", cmd)):
+            raise RuntimeError("look-only guard refused a command: " + cmd)
+
+    def plain(self, key, cmd, timeout=40):
+        self._guard(cmd)
+        try:
+            p = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL, errors="replace")
+            return p.returncode, p.stdout, p.stderr
+        except Exception as e:  # noqa: BLE001
+            return 127, "", str(e)
+
+    def priv(self, key, cmd, timeout=120):
+        self._guard(cmd)
+        env = dict(os.environ, RISH_APPLICATION_ID="com.termux")
+        try:
+            p = subprocess.run([self.rish, "-c", cmd], capture_output=True, text=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL, env=env, errors="replace")
+            return p.returncode, p.stdout, p.stderr
+        except Exception as e:  # noqa: BLE001
+            return 127, "", str(e)
+
+    def try_deep(self):
+        if not self.rish:
+            self.why_not_deep = "Shizuku's shell (rish) isn't set up. Run: sukey setup"
+            return False
+        rc, o, e = self.priv("id", "id -u", timeout=15)
+        uid = "".join(ch for ch in (o.strip().splitlines() or [""])[-1] if ch.isdigit())
+        if uid in ("2000", "0"):
+            self.deep = True
+            return True
+        self.why_not_deep = "Shizuku isn't running (open Shizuku and start it, or run: sukey start)"
+        return False
+
+    def files_in_downloads(self):
+        found = []
+        if not os.path.isdir(DOWNLOADS):
+            return None
+        base_depth = DOWNLOADS.rstrip("/").count("/")
+        for root, dirs, files in os.walk(DOWNLOADS):
+            dirs[:] = [] if root.count("/") - base_depth >= 2 else [x for x in dirs if not x.startswith(".")]
+            for f in files:
+                if f.lower().endswith((".apk", ".apks", ".xapk", ".apkm")):
+                    p = os.path.join(root, f)
+                    try:
+                        st = os.stat(p)
+                        found.append((os.path.relpath(p, DOWNLOADS), st.st_size, st.st_mtime))
+                    except OSError:
+                        pass
+        return sorted(found, key=lambda x: -x[2])
+
+    def now(self):
+        return time.time()
+
+    def label(self, pkg):
+        """App name via aapt, if Termux has it. Read-only."""
+        if not have("aapt") or not PKG_RE.match(pkg):
+            return ""
+        rc, o, _ = self.plain("path", "pm path %s" % pkg, timeout=15)
+        path = ""
+        for ln in o.splitlines():
+            if ln.startswith("package:") and ln.endswith("base.apk"):
+                path = ln[8:].strip()
+        if not path:
+            m = re.search(r"package:(\S+\.apk)", o)
+            path = m.group(1) if m else ""
+        if not path:
+            return ""
+        try:
+            p = subprocess.run(["aapt", "dump", "badging", path], capture_output=True,
+                               text=True, timeout=20, errors="replace")
+            m = re.search(r"application-label:'([^']*)'", p.stdout)
+            return m.group(1) if m else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+
+class DemoRunner(Runner):
+    """A made-up phone with a few planted problems, so you can see what flags look like."""
+
+    def __init__(self):
+        self.rish = "demo"
+        self.deep = True
+        self.why_not_deep = ""
+        self.t0 = time.time()
+        day = 86400
+
+        def stamp(days_ago):
+            return datetime.datetime.fromtimestamp(self.t0 - days_ago * day).strftime("%Y-%m-%d %H:%M:%S")
+
+        self.fx = {
+            "packages3": "\n".join([
+                "package:com.whatsapp  installer=com.android.vending uid:10211",
+                "package:com.spotify.music  installer=com.android.vending uid:10212",
+                "package:com.termux  installer=com.google.android.packageinstaller uid:10230",
+                "package:com.termux.api  installer=com.google.android.packageinstaller uid:10231",
+                "package:moe.shizuku.privileged.api  installer=com.google.android.packageinstaller uid:10232",
+                "package:com.systemservice  installer=com.google.android.packageinstaller uid:10260",
+                "package:com.flashlight.brightpro  installer=com.google.android.packageinstaller uid:10261",
+                "package:com.coolkeys.emoji  installer=com.android.vending uid:10262",
+                "package:com.tile.android  installer=com.android.vending uid:10263",
+            ]),
+            "packages_all": "\n".join("package:" + p for p in [
+                "android", "com.android.settings", "com.samsung.android.messaging",
+                "com.google.android.gms", "com.whatsapp", "com.spotify.music", "com.termux",
+                "com.termux.api", "moe.shizuku.privileged.api", "com.systemservice",
+                "com.flashlight.brightpro", "com.coolkeys.emoji", "com.tile.android"]),
+            "launcher": "\n".join([
+                "6 activities found:", "  Activity #0:",
+                "    priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false",
+                "    com.whatsapp/.Main", "    com.spotify.music/.MainActivity",
+                "    com.termux/.app.TermuxActivity", "    moe.shizuku.privileged.api/.MainActivity",
+                "    com.flashlight.brightpro/.Home", "    com.tile.android/.ui.Launch"]),
+            "acc": "com.flashlight.brightpro/com.flashlight.brightpro.HelperService",
+            "notif": "com.samsung.android.app.watchmanager/.NLService:com.systemservice/.NotifSync",
+            "ime_default": "com.coolkeys.emoji/.KeyboardService",
+            "ime_enabled": "com.samsung.android.honeyboard/.service.HoneyBoardService:com.coolkeys.emoji/.KeyboardService",
+            "proxy": "null", "adb": "1", "adb_wifi": "1", "aovpn": "null",
+            "pdns_mode": "hostname", "pdns_spec": "dns.adguard-dns.com",
+            "netifs": "lo\nwlan0\nrmnet_data0",
+            "dpm": "\n".join([
+                "Current Device Policy Manager state:",
+                "  Enabled Device Admins (User 0, provisioningState: 0):",
+                "    com.google.android.gms/com.google.android.gms.mdm.receivers.MdmDeviceAdminReceiver:",
+                "      uid=10120",
+                "    com.systemservice/.AdminReceiver:",
+                "      uid=10260",
+                "  Encryption Status: per-user"]),
+            "pkginfo": "\n".join([
+                "@@PKG com.whatsapp", "    firstInstallTime=%s" % stamp(400),
+                "    installerPackageName=com.android.vending",
+                "        android.permission.RECORD_AUDIO: granted=true, flags=[ USER_SET ]",
+                "        android.permission.CAMERA: granted=true, flags=[ USER_SET ]",
+                "        android.permission.READ_CONTACTS: granted=true, flags=[ USER_SET ]",
+                "@@PKG com.spotify.music", "    firstInstallTime=%s" % stamp(300),
+                "@@PKG com.termux", "    firstInstallTime=%s" % stamp(5),
+                "        android.permission.RECORD_AUDIO: granted=true, flags=[ USER_SET ]",
+                "@@PKG com.termux.api", "    firstInstallTime=%s" % stamp(5),
+                "        android.permission.READ_SMS: granted=true, flags=[ USER_SET ]",
+                "@@PKG moe.shizuku.privileged.api", "    firstInstallTime=%s" % stamp(5),
+                "@@PKG com.systemservice", "    firstInstallTime=%s" % stamp(2),
+                "        android.permission.RECORD_AUDIO: granted=true, flags=[ USER_SET ]",
+                "        android.permission.ACCESS_FINE_LOCATION: granted=true, flags=[ USER_SET ]",
+                "        android.permission.ACCESS_BACKGROUND_LOCATION: granted=true, flags=[ USER_SET ]",
+                "        android.permission.READ_SMS: granted=true, flags=[ USER_SET ]",
+                "        android.permission.READ_CALL_LOG: granted=true, flags=[ USER_SET ]",
+                "@@PKG com.flashlight.brightpro", "    firstInstallTime=%s" % stamp(9),
+                "        android.permission.CAMERA: granted=true, flags=[ USER_SET ]",
+                "        android.permission.ACCESS_FINE_LOCATION: granted=true, flags=[ USER_SET ]",
+                "@@PKG com.coolkeys.emoji", "    firstInstallTime=%s" % stamp(30),
+                "@@PKG com.tile.android", "    firstInstallTime=%s" % stamp(200),
+                "        android.permission.ACCESS_FINE_LOCATION: granted=true, flags=[ USER_SET ]",
+                "        android.permission.ACCESS_BACKGROUND_LOCATION: granted=true, flags=[ USER_SET ]",
+            ]),
+            "appops": "\n".join([
+                "@@PKG com.systemservice",
+                "RECORD_AUDIO: allow; time=+2h14m3s100ms ago; duration=+12m",
+                "FINE_LOCATION: allow",
+                "    Access: [bg-s] 2026-01-01 00:00:00.000 (-25m3s2ms)",
+                "@@PKG com.whatsapp",
+                "CAMERA: allow; time=+3d1h ago; duration=+40s",
+            ]),
+        }
+        self.downloads = [("SystemUpdate.apk", 4_812_221, self.t0 - 2 * day)]
+
+    def try_deep(self):
+        return True
+
+    def plain(self, key, cmd, timeout=40):
+        self._guard(cmd)
+        return 0, self.fx.get(key, ""), ""
+
+    priv = plain
+
+    def files_in_downloads(self):
+        return list(self.downloads)
+
+    def now(self):
+        return self.t0
+
+    def label(self, pkg):
+        return {"com.systemservice": "System Service", "com.flashlight.brightpro": "Bright Flashlight Pro",
+                "com.coolkeys.emoji": "CoolKeys Emoji Keyboard"}.get(pkg, "")
+
+
+# ── spyware name list ─────────────────────────────────────────────────────
+DEMO_IOC = "- name: TheTruthSpy\n  type: stalkerware\n  packages:\n  - com.systemservice\n  - com.thetruth\n"
+
+
+def load_ioc(demo=False):
+    """Package names from the Echap stalkerware-indicators list (CC-BY 4.0)."""
+    text = DEMO_IOC if demo else None
+    if text is None:
+        try:
+            with open(IOC_FILE, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return None
+    names, cur, in_pkgs = {}, "?", False
+    for ln in text.splitlines():
+        m = re.match(r"^- name:\s*(.+?)\s*$", ln)
+        if m:
+            cur, in_pkgs = m.group(1)[:60], False
+            continue
+        if re.match(r"^\s{2}packages:\s*$", ln):
+            in_pkgs = True
+            continue
+        if in_pkgs:
+            m = re.match(r"^\s{2}-\s*(\S+)\s*$", ln)
+            if m:
+                if PKG_RE.match(m.group(1)):
+                    names[m.group(1)] = re.sub(r"[^\w .&+-]", "", cur)
+                continue
+            in_pkgs = False
+    return names
+
+
+def update_ioc(quiet=False):
+    os.makedirs(SF_HOME, exist_ok=True)
+    tmp = IOC_FILE + ".part"
+    try:
+        p = subprocess.run(["curl", "-fsSL", "--max-time", "60", "-o", tmp, IOC_URL],
+                           capture_output=True, text=True)
+        ok = p.returncode == 0
+    except FileNotFoundError:
+        ok = False
+    if ok:
+        with open(tmp, encoding="utf-8", errors="replace") as f:
+            body = f.read()
+        if "packages:" not in body:
+            ok = False
+    if not ok:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        out("%s!%s Couldn't download the spyware name list (no internet?). The old one, if any, is kept." % (Y, N))
+        return False
+    os.replace(tmp, IOC_FILE)
+    n = len(load_ioc() or {})
+    if not quiet:
+        out("%s✔%s Spyware name list updated: %d app names." % (G, N, n))
+        out("%s  List by Echap's stalkerware-indicators project (CC-BY 4.0).%s" % (D, N))
+    return True
+
+
+# ── collecting ────────────────────────────────────────────────────────────
+def split_list(val):
+    val = (val or "").strip()
+    if not val or val == "null" or "Exception" in val or "denied" in val.lower():
+        return []
+    return [x for x in val.split(":") if "/" in x]
+
+
+def readable(val):
+    """Did a 'settings get' actually answer?"""
+    v = (val or "").strip()
+    return not ("Exception" in v or "denied" in v.lower() or "not found" in v.lower()
+                or "error" in v.lower())
+
+
+def collect(rn):
+    d = {"deep": rn.deep, "checked": [], "not_checked": []}
+
+    def sh(key, cmd, priv_ok=True):
+        if rn.deep and priv_ok:
+            rc, o, e = rn.priv(key, cmd)
+        else:
+            rc, o, e = rn.plain(key, cmd)
+        return rc, o.replace("\r", ""), e
+
+    # third-party apps + who installed them
+    rc, o, e = sh("packages3", "pm list packages -3 -i -U")
+    apps = {}
+    for ln in o.splitlines():
+        m = re.search(r"package:(\S+)", ln)
+        if not m or not PKG_RE.match(m.group(1)):
+            continue
+        inst = re.search(r"installer=(\S+)", ln)
+        apps[m.group(1)] = {"installer": inst.group(1) if inst else "null"}
+    d["apps"] = apps
+    d["apps_ok"] = bool(apps)
+    if apps:
+        d["checked"].append("which apps you installed and where they came from")
+    else:
+        d["not_checked"].append("your app list (the phone wouldn't share it: %s)" % (e.strip()[:80] or "no answer"))
+
+    rc, o, e = sh("packages_all", "pm list packages")
+    d["all_pkgs"] = {m.group(1) for m in re.finditer(r"package:(\S+)", o) if PKG_RE.match(m.group(1))}
+    d["all_pkgs"] |= set(apps)
+
+    rc, o, e = sh("launcher", "cmd package query-activities --brief -a android.intent.action.MAIN "
+                  "-c android.intent.category.LAUNCHER")
+    icons = {m.group(1) for m in re.finditer(r"^\s*([A-Za-z][\w.]*)/[\w.$]+\s*$", o, re.M)}
+    d["icons"] = icons if icons else None
+    if icons:
+        d["checked"].append("which apps have no icon on your home screen")
+    else:
+        d["not_checked"].append("apps with no home-screen icon")
+
+    def setting(key, ns, name):
+        rc, o, e = sh(key, "settings get %s %s" % (ns, name))
+        o = o.strip()
+        return o if rc == 0 and readable(o) and readable(e) else None
+
+    d["acc"] = setting("acc", "secure", "enabled_accessibility_services")
+    d["notif"] = setting("notif", "secure", "enabled_notification_listeners")
+    d["ime_default"] = setting("ime_default", "secure", "default_input_method")
+    d["proxy"] = setting("proxy", "global", "http_proxy")
+    d["adb"] = setting("adb", "global", "adb_enabled")
+    d["adb_wifi"] = setting("adb_wifi", "global", "adb_wifi_enabled")
+    d["aovpn"] = setting("aovpn", "secure", "always_on_vpn_app")
+    d["pdns_mode"] = setting("pdns_mode", "global", "private_dns_mode")
+    d["pdns_spec"] = setting("pdns_spec", "global", "private_dns_specifier")
+    for k, words in (("acc", "apps that can read your screen and press buttons (accessibility)"),
+                     ("notif", "apps that can read all your notifications"),
+                     ("ime_default", "your keyboard"),
+                     ("proxy", "network proxy settings")):
+        (d["checked"] if d[k] is not None else d["not_checked"]).append(words)
+
+    rc, o, e = rn.plain("netifs", "ls /sys/class/net")
+    d["vpn_up"] = bool(re.search(r"^(tun|ppp|ipsec|wg)\w*", o, re.M)) if rc == 0 else None
+
+    # deep-only checks
+    d["admins"], d["owners"], d["perms"], d["installed_at"], d["recent_use"] = [], [], {}, {}, {}
+    if rn.deep:
+        rc, o, e = rn.priv("dpm", "dumpsys device_policy")
+        admins, owners, in_admins = [], [], False
+        ctx = ""
+        for ln in o.replace("\r", "").splitlines():
+            s = ln.strip()
+            if "Device Owner" in s or "Profile Owner" in s:
+                ctx = "Device owner" if "Device Owner" in s else "Profile owner"
+            if s.startswith("Enabled Device Admins"):
+                in_admins = True
+                continue
+            m = re.search(r"admin=ComponentInfo\{([\w.]+)/", s)
+            if m and ctx:
+                owners.append((ctx, m.group(1)))
+            if in_admins:
+                m = re.match(r"^\s+([A-Za-z][\w.]*)/[\w.$]+:\s*$", ln)
+                if m:
+                    admins.append(m.group(1))
+                elif s and not s.startswith("uid=") and not re.match(r"^\s{5,}", ln):
+                    in_admins = False
+        d["admins"], d["owners"] = sorted(set(admins)), sorted(set(owners))
+        d["checked"].append("device admin / device owner apps (apps that can control or lock the phone)")
+
+        pk = [p for p in sorted(apps) if PKG_RE.match(p)]
+        if pk:
+            loop = ("for p in %s; do echo \"@@PKG $p\"; dumpsys package \"$p\" | "
+                    "grep -E 'firstInstallTime=|: granted=true'; done" % " ".join(pk))
+            rc, o, e = rn.priv("pkginfo", loop, timeout=240)
+            cur = None
+            for ln in o.replace("\r", "").splitlines():
+                m = re.match(r"^@@PKG (\S+)", ln)
+                if m:
+                    cur = m.group(1)
+                    d["perms"].setdefault(cur, set())
+                    continue
+                if not cur:
+                    continue
+                m = re.search(r"firstInstallTime=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", ln)
+                if m and cur not in d["installed_at"]:
+                    try:
+                        d["installed_at"][cur] = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+                    except ValueError:
+                        pass
+                m = re.search(r"(android\.permission\.[A-Z_]+): granted=true", ln)
+                if m:
+                    d["perms"][cur].add(m.group(1))
+            d["checked"].append("what each app is allowed to do (mic, camera, location, texts, calls)")
+            d["checked"].append("when each app was installed")
+
+            loop = ("for p in %s; do echo \"@@PKG $p\"; for o in RECORD_AUDIO CAMERA FINE_LOCATION; do "
+                    "cmd appops get \"$p\" $o 2>/dev/null; done; done" % " ".join(pk))
+            rc, o, e = rn.priv("appops", loop, timeout=240)
+            cur, op = None, None
+            for ln in o.replace("\r", "").splitlines():
+                m = re.match(r"^@@PKG (\S+)", ln)
+                if m:
+                    cur, op = m.group(1), None
+                    continue
+                m = re.match(r"^\s*([A-Z_]+):", ln)
+                if m and m.group(1) in APPOPS:
+                    op = m.group(1)
+                if not cur or not op or "Reject" in ln:
+                    continue
+                for t in re.findall(r"(?:;\s*time=\+([\dhmsd]+) ago)|(?:Access:.*\(-([\dhmsd]+)\))", ln):
+                    secs = dur_secs(t[0] or t[1])
+                    if secs is None:
+                        continue
+                    key = (cur, APPOPS[op])
+                    if key not in d["recent_use"] or secs < d["recent_use"][key]:
+                        d["recent_use"][key] = secs
+            d["checked"].append("which apps used the mic, camera or location lately")
+    else:
+        d["not_checked"] += [
+            "device admin / device owner apps",
+            "what each app is allowed to do (mic, camera, location, texts, calls)",
+            "when each app was installed",
+            "which apps used the mic, camera or location lately"]
+
+    d["downloads"] = rn.files_in_downloads()
+    if d["downloads"] is None:
+        d["not_checked"].append("APK files in Download (storage not set up: run termux-setup-storage)")
+    else:
+        d["checked"].append("APK install files sitting in your Download folder")
+    return d
+
+
+# ── judging ───────────────────────────────────────────────────────────────
+class Flags:
+    def __init__(self):
+        self.items = []  # (level, title, why, todo)
+
+    def add(self, level, title, why, todo=""):
+        self.items.append((level, title, why, todo))
+
+
+def source_words(inst):
+    if inst in STORES:
+        return "from the " + STORES[inst], "store"
+    if inst in OTHER_STORES:
+        return "from " + OTHER_STORES[inst], "other-store"
+    if inst in BY_HAND:
+        return BY_HAND[inst], "hand"
+    if inst in (None, "", "null"):
+        return "source unknown (came with the phone, or installed over USB)", "unknown"
+    return "installed by %s" % inst, "other"
+
+
+def judge(d, ioc, rn, demo=False):
+    f = Flags()
+    apps = d["apps"]
+    third = set(apps)
+    labels = {}
+
+    def name(p):
+        if p not in labels:
+            labels[p] = rn.label(p)
+        return "%s (%s)" % (labels[p], p) if labels[p] else p
+
+    def src(p):
+        return source_words(apps.get(p, {}).get("installer"))
+
+    nulls = sum(1 for a in apps.values() if a["installer"] in ("null", ""))
+    installer_known = bool(apps) and nulls < 0.6 * len(apps)
+
+    def suspicious_src(p):
+        kind = src(p)[1]
+        return p in third and not YOURS.match(p) and (
+            kind in ("hand", "other") or (kind == "unknown" and installer_known))
+
+    # 1. known spyware names
+    if ioc:
+        for p in sorted(d["all_pkgs"]):
+            if p in ioc:
+                f.add("RED", "Known spyware: %s" % name(p),
+                      "This app name is on a public list of stalkerware (%s family). "
+                      "These apps hide on a phone and send texts, calls and location to someone else." % ioc[p],
+                      "Don't just delete it if you feel unsafe: it may alert whoever put it there. "
+                      "Talk to someone you trust first, then remove it in Settings > Apps.")
+
+    # 2. device owner / admins
+    for kind, p in d["owners"]:
+        f.add("RED", "%s set: %s" % (kind, name(p)),
+              "A device owner or profile owner can watch and control almost everything on the phone. "
+              "That's normal for a work phone run by an employer, and not normal on a personal phone.",
+              "If this isn't a work-managed phone, take it to a phone store or check Settings > Security and privacy.")
+    for p in d["admins"]:
+        if p not in third:
+            continue
+        lvl = "RED" if suspicious_src(p) else "LOOK"
+        f.add(lvl, "Device admin app: %s" % name(p),
+              "Device admin apps can lock or wipe the phone and are hard to uninstall. Spy apps use this "
+              "to stay put. This one is %s." % src(p)[0],
+              "Open Settings, search 'device admin', and switch off any you don't recognize.")
+
+    # 3. accessibility
+    for comp in split_list(d["acc"]):
+        p = comp.split("/")[0]
+        if p not in third:
+            continue
+        lvl = "LOOK" if not suspicious_src(p) else "RED"
+        f.add(lvl, "Can read your screen: %s" % name(p),
+              "Accessibility lets an app see everything on screen, what you type, and press buttons for you. "
+              "It's the main tool spy apps use. This one is %s." % src(p)[0],
+              "Open Settings, search 'installed apps' under Accessibility, and turn off any you didn't set up.")
+
+    # 4. notification readers
+    for comp in split_list(d["notif"]):
+        p = comp.split("/")[0]
+        if p not in third:
+            continue
+        lvl = "LOOK" if not suspicious_src(p) else "RED"
+        f.add(lvl, "Reads all your notifications: %s" % name(p),
+              "This app sees every notification, including message previews and login codes. "
+              "Fine for a smartwatch app; a red flag for anything you don't recognize. This one is %s." % src(p)[0],
+              "Open Settings, search 'notification access', and turn off any you didn't set up.")
+
+    # 5. keyboard
+    ime = (d["ime_default"] or "").split("/")[0]
+    if ime and ime in third and not YOURS.match(ime):
+        f.add("RED" if suspicious_src(ime) else "LOOK", "Your keyboard is a downloaded app: %s" % name(ime),
+              "A keyboard sees every letter you type, passwords included. Samsung's and Google's keyboards "
+              "are safe; others are only as trustworthy as whoever made them. This one is %s." % src(ime)[0],
+              "If you didn't pick this keyboard, switch back in Settings > General management > Keyboard list.")
+
+    # 6. powers held by apps from outside the stores / hidden apps
+    for p in sorted(third):
+        if YOURS.match(p):
+            continue
+        powers = {tag for perm, tag, _ in POWERS if perm in d["perms"].get(p, set())}
+        spy = powers & SPY_POWERS
+        hidden = d["icons"] is not None and p not in d["icons"]
+        words = ", ".join(w for perm, tag, w in POWERS if perm in d["perms"].get(p, set()))
+        if spy and suspicious_src(p):
+            f.add("RED", "Outside app with spying powers: %s" % name(p),
+                  "It's %s and it can %s." % (src(p)[0], words),
+                  "If you don't know exactly what it is, uninstall it in Settings > Apps.")
+        elif hidden and (spy or suspicious_src(p)):
+            f.add("LOOK", "App with no home-screen icon: %s" % name(p),
+                  "Spy apps hide their icon. Plug-ins and keyboards also have none, so this alone isn't proof."
+                  + (" It can %s." % words if words else "") + " It's %s." % src(p)[0],
+                  "Find it in Settings > Apps and check you know what it is.")
+        elif suspicious_src(p) and d["apps_ok"]:
+            f.add("LOOK", "Installed from outside the stores: %s" % name(p),
+                  "It's %s. Apps from outside Play or Galaxy Store skip their safety checks." % src(p)[0],
+                  "Fine if you installed it on purpose. If not, uninstall it in Settings > Apps.")
+
+    # 7. recent mic / camera / location use
+    for (p, what), secs in sorted(d["recent_use"].items(), key=lambda x: x[1]):
+        if YOURS.match(p) or secs > 2 * 86400:
+            continue
+        hidden = d["icons"] is not None and p not in d["icons"]
+        lvl = "LOOK" if (suspicious_src(p) or hidden) else "FYI"
+        f.add(lvl, "Used the %s %s: %s" % (what, age_words(secs), name(p)),
+              "Check that lines up with when you were using it. If not, it used the %s in the background." % what,
+              "Samsung's Privacy dashboard (Settings, search 'privacy dashboard') shows this too.")
+
+    # 8. new apps
+    now = rn.now()
+    for p, t in sorted(d["installed_at"].items(), key=lambda x: -x[1]):
+        if YOURS.match(p) or now - t > 14 * 86400:
+            continue
+        f.add("FYI", "New in the last 2 weeks: %s" % name(p),
+              "Installed %s, %s. If you don't remember installing it, look closer." % (
+                  age_words(int(now - t)), src(p)[0]))
+    if not demo and apps:
+        try:
+            with open(LAST_APPS) as fh:
+                before = {ln.strip() for ln in fh if ln.strip()}
+            for p in sorted(third - before):
+                if not YOURS.match(p):
+                    f.add("LOOK", "New since your last check: %s" % name(p),
+                          "This app wasn't here the last time you ran Secure Front. It's %s." % src(p)[0])
+        except OSError:
+            pass
+
+    # 9. network
+    if d["proxy"] and d["proxy"] not in ("null", ":0", ""):
+        f.add("RED", "Your internet goes through a proxy: %s" % d["proxy"][:60],
+              "A proxy can see and change your web traffic. Phones don't use one unless someone set it up.",
+              "Open Settings > Connections > Wi-Fi > your network > View more, and set Proxy to None.")
+    if d["aovpn"] and d["aovpn"] not in ("null", ""):
+        p = d["aovpn"]
+        f.add("LOOK" if suspicious_src(p) or p not in d["all_pkgs"] else "FYI", "Always-on VPN: %s" % name(p),
+              "All your traffic goes through this VPN app. Fine if it's yours; a VPN you didn't set up can see everything.")
+    elif d["vpn_up"]:
+        f.add("FYI", "A VPN is on right now",
+              "Your traffic is going through a VPN. Fine if you turned it on.")
+    if d["pdns_mode"] == "hostname" and d["pdns_spec"]:
+        f.add("FYI", "Private DNS: %s" % d["pdns_spec"][:60],
+              "Fine if you set it (sukey's ad blocker uses dns.adguard-dns.com).")
+    if d["adb"] == "1" or d["adb_wifi"] == "1":
+        f.add("FYI", "USB / wireless debugging is on",
+              "Shizuku needs this, so it's expected. Anyone with your unlocked phone and a computer could "
+              "use it too, so switch it off in Developer options when you're done.")
+
+    # 10. APK files waiting in Download
+    for rel, size, mt in (d["downloads"] or [])[:10]:
+        f.add("LOOK", "Install file in Download: %s" % rel,
+              "An APK installs an app straight from a file, skipping the store. %.1f MB, saved %s." % (
+                  size / 1e6, age_words(int(rn.now() - mt))),
+              "Only install it if you know where it came from. It's safe to delete if you don't need it.")
+
+    # 11. your own tools (FYI)
+    mine = sorted(p for p in third if YOURS.match(p))
+    if mine:
+        f.add("FYI", "Your own tools: %s" % ", ".join(mine),
+              "Termux and Shizuku come from outside the stores on purpose, so they're not flagged.")
+    return f
+
+
+# ── report ────────────────────────────────────────────────────────────────
+LEVELS = [("RED", R, "LOOK NOW", "If you don't recognize it, act on it."),
+          ("LOOK", Y, "WORTH A LOOK", "Probably fine, but check you know what it is."),
+          ("FYI", C, "FYI", "Good to know, nothing wrong on its own.")]
+
+
+def report(d, flags, rn, ioc, demo):
+    lines = []
+    add = lines.append
+    now = datetime.datetime.fromtimestamp(rn.now()).strftime("%b %d %Y, %I:%M %p")
+    add("%s%s── Secure Front: phone privacy check ──%s  %s%s%s" % (B, M, N, D, now, N))
+    if demo:
+        add("%sDEMO: a made-up phone with planted problems. Nothing here is about your phone.%s" % (Y, N))
+    add("%sMode:%s %s" % (B, N, "Deep check (through Shizuku)" if d["deep"] else
+                           "Basic check (plain Termux)"))
+    if not d["deep"] and rn.why_not_deep:
+        add("%s  For the deep check: %s%s" % (D, rn.why_not_deep, N))
+    add("%sSpyware name list:%s %s" % (B, N, ("%d names" % len(ioc)) if ioc else
+                                       "not downloaded yet (run: securefront update)"))
+    if d["apps"]:
+        add("%sApps you installed:%s %d" % (B, N, len(d["apps"])))
+
+    counts = {lv: sum(1 for x in flags.items if x[0] == lv) for lv, *_ in LEVELS}
+    add("")
+    add("%s%d look now%s · %s%d worth a look%s · %s%d FYI%s" % (
+        R + B, counts["RED"], N, Y + B, counts["LOOK"], N, C, counts["FYI"], N))
+
+    for lv, col, title, meaning in LEVELS:
+        items = [x for x in flags.items if x[0] == lv]
+        if not items:
+            continue
+        add("")
+        add("%s%s%s %s%s— %s%s" % (col, B, title, N, D, meaning, N))
+        for _, t, why, todo in items:
+            add("%s●%s %s%s%s" % (col, N, B, t, N))
+            add("    %s" % why)
+            if todo:
+                add("    %s→ %s%s" % (G, todo, N))
+
+    if not counts["RED"] and not counts["LOOK"]:
+        add("")
+        if d["apps_ok"]:
+            add("%s✔ Nothing stood out.%s" % (G + B, N))
+        else:
+            add("%s! The phone wouldn't share its app list, so this check couldn't see much.%s" % (Y + B, N))
+            add("  No flags here does NOT mean the phone is clean. Set up Shizuku (sukey setup) and run it again.")
+
+    add("")
+    add("%sChecked:%s %s." % (B, N, "; ".join(d["checked"]) or "nothing"))
+    if d["not_checked"]:
+        add("%sNot checked this time:%s %s." % (B, N, "; ".join(d["not_checked"])))
+    add("")
+    add("%sA clean result doesn't prove nothing's there.%s Spy apps rename themselves and new ones show up" % (B, N))
+    add("all the time, and this can't see inside apps, read certificates you installed, or check the")
+    add("phone's own software. Also run these two built-in scans:")
+    add("  • Play Store > tap your profile picture > Play Protect > Scan")
+    add("  • Settings > Device care > Device protection > Scan phone")
+    add("%sIf you think someone is watching you, check from a phone or computer they can't reach,%s" % (D, N))
+    add("%sand don't wipe the phone first if you might need proof.%s" % (D, N))
+    if ioc:
+        add("%sSpyware names: Echap stalkerware-indicators, CC-BY 4.0.%s" % (D, N))
+    return lines
+
+
+def run_check(demo=False, save=True):
+    rn = DemoRunner() if demo else Runner()
+    if not demo:
+        out("%sLooking through the phone… (only reading, nothing gets changed)%s" % (D, N))
+        rn.try_deep()
+        if not rn.deep:
+            out("%s› %s. Running the basic check.%s" % (C, rn.why_not_deep, N))
+    ioc = load_ioc(demo=demo)
+    d = collect(rn)
+    flags = judge(d, ioc, rn, demo=demo)
+    lines = report(d, flags, rn, ioc, demo)
+    out()
+    for ln in lines:
+        out(ln)
+    if not demo and save:
+        os.makedirs(REPORTS, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+        path = os.path.join(REPORTS, "check-%s.txt" % stamp)
+        with open(path, "w") as fh:
+            fh.write("\n".join(plain(x) for x in lines) + "\n")
+        if d["apps"]:
+            with open(LAST_APPS, "w") as fh:
+                fh.write("\n".join(sorted(d["apps"])) + "\n")
+        out()
+        out("%sSaved: %s  (see it again: securefront last)%s" % (D, path.replace(HOME, "~"), N))
+    return 1 if any(x[0] == "RED" for x in flags.items) else 0
+
+
+def show_last():
+    try:
+        files = sorted(f for f in os.listdir(REPORTS) if f.startswith("check-"))
+    except OSError:
+        files = []
+    if not files:
+        out("No saved check yet. Run: securefront check")
+        return 1
+    with open(os.path.join(REPORTS, files[-1])) as fh:
+        sys.stdout.write(fh.read())
+    return 0
+
+
+# ── injscan bridge ────────────────────────────────────────────────────────
+def injscan(args):
+    exe = shutil.which("injscan") or (os.path.join(HOME, "bin/injscan")
+                                      if os.path.isfile(os.path.join(HOME, "bin/injscan")) else None)
+    if not exe:
+        out("%s!%s injscan isn't installed." % (Y, N))
+        if ask("Install it now? [y/N] ").strip().lower().startswith("y"):
+            subprocess.run(["bash", "-c", 'curl -fsSL "$0" | bash', INJSCAN_INSTALL])
+            exe = shutil.which("injscan") or os.path.join(HOME, "bin/injscan")
+        if not exe or not os.path.isfile(exe):
+            return 2
+    return subprocess.run([exe] + list(args)).returncode
+
+
+def injscan_prompt():
+    out("Paste a link or a file path. Press Enter alone to scan what you last copied.")
+    target = ask("> ").strip().strip("'\"")
+    if target:
+        if target.startswith("~"):
+            target = os.path.expanduser(target)
+        return injscan([target])
+    if not have("termux-clipboard-get"):
+        out("Copied-text scanning needs Termux:API (pkg install termux-api).")
+        return 2
+    clip = subprocess.run(["termux-clipboard-get"], capture_output=True, text=True).stdout
+    if not clip.strip():
+        out("Nothing copied right now.")
+        return 2
+    exe = shutil.which("injscan")
+    if not exe:
+        return injscan([])
+    return subprocess.run([exe], input=clip, text=True).returncode
+
+
+ABOUT = """Secure Front %s · look-only security kit
+
+Phone privacy check
+  Basic (plain Termux): your installed apps and where each came from, apps
+  with no home-screen icon, apps that can read your screen (accessibility),
+  apps that read all notifications, your keyboard, proxy / VPN / private DNS,
+  debugging, and APK install files in Download.
+  Deep (Shizuku running): adds device admin / device owner apps, what each
+  app may do (mic, camera, location, texts, call history), install dates,
+  and which apps used the mic, camera or location lately.
+
+It never changes anything: every command goes through a guard that refuses
+anything that could uninstall, switch off, revoke or change a setting.
+
+It can't see inside apps, certificates you installed, the phone's own
+software, or spy tools that came from the factory or need a computer to
+find. A clean result isn't proof, so also run Play Protect and Samsung's
+Device protection scan.
+
+injscan
+  Finds hidden orders aimed at an AI in a file, a web page or copied text.
+""" % VERSION
+
+
+def menu():
+    while True:
+        out()
+        out("%s%s  ◆ Secure Front %s%s  %slook-only security kit%s" % (B, M, VERSION, N, D, N))
+        out("  %s1)%s Check my phone for spying apps" % (C, N))
+        out("  %s2)%s Demo: see what a flagged phone looks like" % (C, N))
+        out("  %s3)%s Last saved check" % (C, N))
+        out("  %s4)%s Scan a link, file or copied text for hidden AI orders (injscan)" % (C, N))
+        out("  %s5)%s injscan demo" % (C, N))
+        out("  %s6)%s Update the spyware name list" % (C, N))
+        out("  %s7)%s What this can and can't see" % (C, N))
+        out("  %sq)%s Quit" % (C, N))
+        c = ask("%s› %s" % (G, N)).strip().lower()
+        if c in ("q", "quit", "exit", "0", ""):
+            if c == "":
+                continue
+            return 0
+        {"1": lambda: run_check(),
+         "2": lambda: run_check(demo=True),
+         "3": show_last,
+         "4": injscan_prompt,
+         "5": lambda: injscan(["--demo"]),
+         "6": update_ioc,
+         "7": lambda: out(ABOUT)}.get(c, lambda: out("Pick 1-7 or q."))()
+        ask("%s(Enter for the menu)%s " % (D, N))
+
+
+def main(argv):
+    a = argv[1:]
+    cmd = a[0] if a else ""
+    if cmd in ("", "menu"):
+        if not sys.stdin.isatty():
+            out(__doc__.strip())
+            return 0
+        return menu()
+    if cmd in ("check", "scan"):
+        return run_check(save="--no-save" not in a)
+    if cmd == "demo":
+        return run_check(demo=True)
+    if cmd == "last":
+        return show_last()
+    if cmd == "update":
+        return 0 if update_ioc() else 2
+    if cmd in ("inj", "injscan"):
+        return injscan(a[1:])
+    if cmd in ("about", "info"):
+        out(ABOUT)
+        return 0
+    if cmd in ("-v", "--version", "version"):
+        out("securefront %s" % VERSION)
+        return 0
+    out(__doc__.strip())
+    return 0 if cmd in ("-h", "--help", "help") else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        out()
+        sys.exit(130)
+    except BrokenPipeError:  # output piped into head/less and closed early
+        try:
+            sys.stdout = open(os.devnull, "w")
+        except OSError:
+            pass
+        sys.exit(0)
