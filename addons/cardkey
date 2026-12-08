@@ -97,20 +97,33 @@ scan_wifi() {  # ask every address on the phone's Wi-Fi for the Launcher's /ping
     head -n1
 }
 
+# A new address only becomes HOST once you say it's your Cardputer. Anything on the same Wi-Fi
+# can answer /ping the way the Launcher does, and the next step sends it your login.
+use_host() {  # use_host IP — true if you OK it (a script with no one to ask gets a no)
+  local h="$1"
+  [[ $h == "$HOST" ]] && return 0
+  if [[ ! -t 0 ]]; then
+    err "Found something at $h that answers like a Cardputer, but it isn't the one you OK'd. Run cardkey on its own to check it."
+    return 1
+  fi
+  say "${Y}Found a Cardputer at ${B}$h${N}${Y}.${N} Its WebUI screen shows its IP." >&2
+  confirm "Is that the IP on your Cardputer's screen?" || return 1
+  HOST="$h"; save_conf
+}
+
 connect() {  # sets HOST to a Cardputer that answers, remembering it for next time
   local h tried=()
   for h in "$HOST" launcher.local 192.168.4.1; do
     [[ -z $h || " ${tried[*]} " == *" $h "* ]] && continue
     tried+=("$h")
     if probe "$h"; then
-      [[ $h != "$HOST" ]] && { HOST="$h"; save_conf; }
-      return 0
+      use_host "$h" && return 0
     fi
   done
   [[ -t 2 ]] && printf '%s' "${D}Looking for the Cardputer on your Wi-Fi…${N}" >&2
   h="$(scan_wifi)"
   [[ -t 2 ]] && printf '\r\e[K' >&2
-  if [[ -n $h ]]; then HOST="$h"; save_conf; return 0; fi
+  if [[ -n $h ]] && use_host "$h"; then return 0; fi
   err "Can't find the Cardputer."
   say "  On it, open ${B}Launcher → WebUI${N} and keep that screen up, then try again." >&2
   say "  Its screen shows an IP — you can also set it: ${B}cardkey host 192.168.x.x${N}" >&2
@@ -125,7 +138,12 @@ login() {  # login [quiet]
     where="$(curl -sS -m 10 -c "$JAR" -o /dev/null -w '%{redirect_url}' \
       --data-urlencode "username=$USERNAME" --data-urlencode "password=$PASSWORD" \
       "http://$HOST/login" 2>/dev/null)"
-    if grep -q ESP32SESSION "$JAR" 2>/dev/null && [[ $where != *failed* ]]; then return 0; fi
+    if grep -q ESP32SESSION "$JAR" 2>/dev/null && [[ $where != *failed* ]]; then
+      if [[ $USERNAME == admin && $PASSWORD == launcher && -t 1 ]]; then
+        say "${Y}Your Cardputer still has the default login (admin / launcher).${N} Anyone on the same Wi-Fi can use its WebUI. Change it on the Cardputer, then run: cardkey login" >&2
+      fi
+      return 0
+    fi
     if [[ ! -t 0 ]]; then err "Login to the Cardputer failed — run: cardkey login"; return 1; fi
     say "${Y}The Cardputer didn't accept the login.${N} Its WebUI screen shows Usr and Pwd." >&2
     read -rp "  Usr: " USERNAME

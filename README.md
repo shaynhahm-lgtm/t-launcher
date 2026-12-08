@@ -200,7 +200,7 @@ Every add-on has a block in [`addons/INDEX`](addons/INDEX): a short and long des
 
 | Add-on | What it does |
 |---|---|
-| **dropwatch** | Watches your Download folder and handles new files by type: scripts become commands in `~/bin` (installed, never run), APKs get scanned, AppImages go to appdrop, `.bin` firmware is filed away. Every change pops a notification with an **Undo** button. |
+| **dropwatch** | Watches your Download folder and handles new files by type: scripts become commands in `~/bin` once you tap **Install** on its notification (never run, and never installed without your tap), APKs get scanned, AppImages go to appdrop, `.bin` firmware is filed away. Every change pops a notification with an **Undo** button. |
 | **tdoctor** | Checks your Termux setup and fixes what it can: storage access, a dead package mirror, half-installed or outdated packages, scripts that won't run (permissions, Windows line endings, bad `#!` lines), PATH, caches, pip upgraded the wrong way. |
 | **netkey** | What's on your Wi-Fi: scan, name devices, flag new ones, figure out what a device is from its open ports, connection info, speed test, and a background watch that notifies you when a new device joins. Uses nmap, no root. |
 | **offset** | Pipe offset and grade math in feet and tenths: run and diagonal for 11¼, 22½ and 45 bends, find the bend from rise and run, rolling offsets, cut length after take-offs, sewer fall and end elevation. |
@@ -214,7 +214,7 @@ Every add-on has a block in [`addons/INDEX`](addons/INDEX): a short and long des
 | **recentkey** | Recent files in **MENU → GO → Recent files**. Tracks opened, viewed, edited, and shared files; updates paths after moves and renames (including folders). Shows up to 20 newest unique files in an fzf picker; Enter reveals the file’s folder. Missing, unreadable, and trashed files are skipped. History lives in `${XDG_DATA_HOME:-~/.local/share}/t-launcher/recent.tsv`, never in `.config`. |
 
 ```
-dropwatch                    status · start | stop · undo · history · rules
+dropwatch                    status · start | stop · approve · undo · history · rules
 tdoctor                      check, then offer to fix   (--fix = no questions, --quick = offline)
 netkey                       menu · scan [--deep] · what IP · info · speed · watch start
 offset 2.4                   every common bend for a 2.4 ft offset · offset help for the rest

@@ -4,7 +4,7 @@
 #  files automatically, by type:
 #
 #    scripts (.sh .bash .py, or anything starting with #!)
-#                 → installed to ~/bin as a command (never run)
+#                 → asks first (Install button), then ~/bin (never run)
 #    .apk         → scanned with apkscan, report saved
 #    .AppImage    → handed to appdrop
 #    .bin         → copied to ~/cardputer/firmware
@@ -16,7 +16,7 @@
 # ─────────────────────────────────────────────────────────────
 set -u
 shopt -u patsub_replacement 2>/dev/null || true
-VERSION="1.0"
+VERSION="1.1"
 
 DL="${DROPWATCH_DIR:-/storage/emulated/0/Download}"
 BIN="${DROPWATCH_BIN:-$HOME/bin}"
@@ -28,6 +28,7 @@ JOURNAL="$DATA/journal"
 BACKUPS="$DATA/backup"
 LOG="$DATA/dropwatch.log"
 PIDFILE="$DATA/dropwatch.pid"
+PENDING="$DATA/pending"               # scripts waiting for your Install tap
 REPORTS="$HOME/dropwatch/reports"
 FIRMWARE="$HOME/cardputer/firmware"
 APPDROP_HOME="${APPDROP_HOME:-$HOME/appdrop}"
@@ -39,6 +40,7 @@ HERE="$(readlink -f "${BASH_SOURCE[0]}")"
 DAEMON=0
 QUIET=0
 FORCE_NAME=""
+BY_HAND=0     # 1 = you asked for this file (route, or the Install button)
 RULES_MTIME=""
 declare -A SEEN=() RULE=()
 
@@ -92,11 +94,15 @@ clean_name() {
   printf '%s' "$n"
 }
 
-notify() {  # notify TEXT [undo-id] [file-to-open]
+notify() {  # notify TEXT [undo-id] [file-to-open]   (NOTIFY_ASK=ID: an Install button instead of Undo)
   command -v termux-notification >/dev/null 2>&1 || return 0
-  local nid="dropwatch-${2:-$RANDOM}"
+  local nid="dropwatch-${2:-${NOTIFY_ASK:-$RANDOM}}"
   local args=(--id "$nid" --group dropwatch --title "dropwatch" --content "$1")
-  [[ -n ${2:-} ]] && args+=(--button1 "Undo" --button1-action "bash $(printf %q "$SELF") undo $2")
+  if [[ -n ${NOTIFY_ASK:-} ]]; then
+    args+=(--button1 "Install" --button1-action "bash $(printf %q "$SELF") approve $NOTIFY_ASK")
+  elif [[ -n ${2:-} ]]; then
+    args+=(--button1 "Undo" --button1-action "bash $(printf %q "$SELF") undo $2")
+  fi
   [[ -n ${3:-} ]] && args+=(--button2 "Open" --button2-action "termux-open $(printf %q "$3")")
   # timeout: termux-api hangs forever if the Termux:API app is missing
   timeout 10 termux-notification "${args[@]}" >/dev/null 2>&1 </dev/null &
@@ -110,7 +116,8 @@ write_default_rules() {
 #   extension = handler
 #
 # handlers:
-#   script     install to ~/bin as a command (never runs it)
+#   script     offer to install it to ~/bin as a command: tap Install on the
+#              notification (it never runs it, and never installs without your tap)
 #   apk        scan with apkscan, report in ~/dropwatch/reports
 #   appimage   move to appdrop and install it
 #   firmware   copy to ~/cardputer/firmware
@@ -172,6 +179,7 @@ do_script() {
   fi
 
   mkdir -p "$BIN"; mkdirs
+  if (( ! BY_HAND )); then ask_install "$f" "$tool"; return; fi
   tmp="$(mktemp "$DATA/.incoming.XXXXXX")" || return
   if ! cp -- "$f" "$tmp"; then rm -f "$tmp"; log "fail  couldn't read $name"; return; fi
   sed -i 's/\r$//' "$tmp"                                   # Windows line endings
@@ -197,6 +205,48 @@ do_script() {
     log "new dropwatch installed — reloading"
     exec bash "$dest" _run
   fi
+}
+
+# A script showed up in Download on its own. Anything on the phone that can write to Download
+# (a web page's download, a shared file, another app) could have put it there, so it is never
+# installed without your tap. A frozen copy waits in PENDING; Install installs that copy, so the
+# file can't be swapped after you've looked.
+ask_install() {
+  local f="$1" tool="$2" name="${1##*/}" id dir what
+  id="$(new_id)"; dir="$PENDING/$id"
+  mkdir -p "$dir" || return
+  if ! cp -- "$f" "$dir/$name"; then rm -rf "$dir"; log "fail  couldn't read $name"; return; fi
+  printf '%s\n' "$tool" >"$dir/.tool"
+  if [[ -e $BIN/$tool ]]; then what="replace your $tool"; else what="install it as $tool"; fi
+  log "wait  $name — tap Install to $what (or: dropwatch approve $id)"
+  NOTIFY_ASK="$id" notify "New script $name. Tap Install to $what."
+}
+
+cmd_approve() {
+  local id="${1:-}" dir f tool
+  if [[ -z $id ]]; then   # newest waiting one
+    id="$(ls -1 "$PENDING" 2>/dev/null | grep -E '^[0-9]+$' | sort -n | tail -n1)"
+  fi
+  [[ $id =~ ^[0-9]+$ ]] || { say "Nothing waiting to install."; return 1; }
+  dir="$PENDING/$id"
+  tool="$(head -n1 "$dir/.tool" 2>/dev/null)"
+  f="$(find "$dir" -maxdepth 1 -type f ! -name .tool -print -quit 2>/dev/null)"
+  [[ -n $f && $tool =~ ^[A-Za-z0-9._+-]+$ ]] || { say "That one isn't waiting any more."; rm -rf "$dir"; return 1; }
+  command -v termux-notification-remove >/dev/null 2>&1 &&
+    { timeout 5 termux-notification-remove "dropwatch-$id" >/dev/null 2>&1 </dev/null & }
+  BY_HAND=1 FORCE_NAME="$tool"
+  do_script "$f"
+  rm -rf "$dir"
+  if [[ $tool == dropwatch ]] && is_running; then cmd_stop; cmd_start; fi
+}
+
+cmd_pending() {
+  local d n=0
+  for d in "$PENDING"/*/; do
+    [[ -f $d.tool ]] || continue
+    n=$((n+1)); printf '  %s  %s → %s\n' "$(basename "$d")" "$(find "$d" -maxdepth 1 -type f ! -name .tool -printf '%f' -quit)" "$(head -n1 "$d.tool")"
+  done
+  (( n )) || say "Nothing waiting to install."
 }
 
 do_apk() {
@@ -408,7 +458,7 @@ cmd_route() {
   [[ -n $f ]] || { say "usage: dropwatch route FILE [NAME]"; return 1; }
   [[ -f $f ]] || { [[ -f $DL/$f ]] && f="$DL/$f"; }
   [[ -f $f ]] || { say "Not found: $1"; return 1; }
-  FORCE_NAME="${2:-}"
+  FORCE_NAME="${2:-}"; BY_HAND=1
   mkdirs
   handle "$(readlink -f -- "$f")"
   wait   # let apk/appimage jobs finish when run by hand
@@ -502,13 +552,15 @@ ${B}dropwatch $VERSION${N} — auto-handles new files in your Download folder
   dropwatch log [-f]            show the log (-f follows it live)
   dropwatch history             changes you can undo
   dropwatch undo [ID]           undo the newest change (or a specific one)
+  dropwatch pending             scripts waiting for your Install tap
+  dropwatch approve [ID]        install one that's waiting (newest if no ID)
   dropwatch route FILE [NAME]   handle a file right now
                                 (NAME = install it as that command)
   dropwatch rules               edit what happens to each file type
   dropwatch install | uninstall
 
 By default:
-  scripts (.sh .bash .py, or #!)  → ~/bin as a command (installed, never run)
+  scripts (.sh .bash .py, or #!)  → asks first (Install button), then ~/bin; never run
   .apk                            → apkscan report in ~/dropwatch/reports
   .AppImage                       → moved to appdrop and installed
   .bin                            → copied to ~/cardputer/firmware
@@ -533,6 +585,8 @@ case "$cmd" in
   history|hist)       cmd_history ;;
   undo)               cmd_undo "$@" ;;
   route|now|add)      cmd_route "$@" ;;
+  approve|ok)         cmd_approve "$@" ;;
+  pending|waiting)    cmd_pending ;;
   rules)              cmd_rules ;;
   install|setup)      cmd_install ;;
   uninstall|remove)   cmd_uninstall ;;

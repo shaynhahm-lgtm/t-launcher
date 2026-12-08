@@ -1221,7 +1221,7 @@ launch_desk() {
 launch_fieldkit() {
   [ -d "$FIELDKIT_DIR" ] || { msg "~/fieldkit not found."; return; }
   if ! pgrep -f "http.server 8080" >/dev/null 2>&1; then
-    (cd "$FIELDKIT_DIR" && nohup python3 -m http.server 8080 >/dev/null 2>&1 &)
+    (cd "$FIELDKIT_DIR" && nohup python3 -m http.server 8080 --bind 127.0.0.1 >/dev/null 2>&1 &)
     sleep 1
   fi
   termux-open-url "http://localhost:8080/index.html"

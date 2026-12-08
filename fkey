@@ -153,7 +153,7 @@ lookup(){
     printf '  The skeleton of every web page. Browsers render it visually.\n'
     sec "How to use"
     cmd "termux-open file.html"         "open in phone browser"
-    cmd "python -m http.server 8080"    "serve locally (then visit localhost:8080)"
+    cmd "python -m http.server 8080 --bind 127.0.0.1" "serve to this phone only (localhost:8080)"
     cmd "nano file.html"                "view/edit raw"
     cmd "tidy -errors -quiet file.html" "validate"
     tip ".html + .css + .js together = a complete web app."

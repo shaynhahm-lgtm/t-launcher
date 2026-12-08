@@ -229,24 +229,24 @@ _rish_from_apk() { # $1 = dest dir
   unzip -p "$apk" "$r" >"$1/rish" && unzip -p "$apk" "$d" >"$1/rish_shizuku.dex"
 }
 
-_find_exported() {
-  find "$SHARED" -maxdepth 4 -type f -name rish_shizuku.dex -not -path '*/Android/*' 2>/dev/null | head -n1
+_find_exported() { # $1 = marker file: only files exported after it was made count
+  find "$SHARED" -maxdepth 4 -type f -name rish_shizuku.dex -not -path '*/Android/*' -newer "$1" 2>/dev/null | head -n1
 }
 
 _rish_from_export() { # $1 = dest dir — fallback: files exported from Shizuku's app
-  local hit start=$SECONDS
-  hit=$(_find_exported)
-  if [ -z "$hit" ]; then
-    warn "Couldn't pull rish out of the Shizuku app automatically."
-    info "In Shizuku: ${W}Use Shizuku in terminal apps › Export files${N} › choose your Download folder."
-    open_shizuku
-    printf '%s' "${D}Watching for the exported files${N}"
-    while [ -z "$hit" ] && (( SECONDS - start < 300 )); do
-      sleep 3; printf '.'; hit=$(_find_exported)
-    done
-    printf '\n'
-  fi
+  # Shared storage is writable by other apps, so an old rish lying around there is never used:
+  # only a copy exported while this waits, and only after you OK where it was found.
+  local hit start=$SECONDS mark; mark=$(mktemp) || return 1
+  warn "Couldn't pull rish out of the Shizuku app automatically."
+  info "In Shizuku: ${W}Use Shizuku in terminal apps › Export files${N} › choose your Download folder."
+  open_shizuku
+  printf '%s' "${D}Watching for the files you export now${N}"
+  while [ -z "$hit" ] && (( SECONDS - start < 300 )); do
+    sleep 3; printf '.'; hit=$(_find_exported "$mark")
+  done
+  printf '\n'; rm -f "$mark"
   [ -n "$hit" ] && [ -f "$(dirname "$hit")/rish" ] || return 1
+  confirm "Found the exported files in $(dirname "$hit"). Did you just export them from Shizuku?" n || return 1
   cp "$(dirname "$hit")/rish" "$1/rish" && cp "$hit" "$1/rish_shizuku.dex"
 }
 

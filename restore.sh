@@ -151,7 +151,7 @@ export PATH="$HOME/bin:$HOME/appdrop/bin:$HOME/.local/bin:$PATH"
 # --- cheat sheet aliases ---
 alias update='pkg update -y && pkg upgrade -y'
 alias py='python'
-alias serve='python -m http.server 8080'
+alias serve='python -m http.server 8080 --bind 127.0.0.1'   # this phone only, not the whole Wi-Fi
 myip() { echo "Phone: $(ifconfig 2>/dev/null | awk '/inet / && $2 != "127.0.0.1" {print $2; exit}')"; echo "Internet: $(curl -fsS --max-time 5 https://ifconfig.me 2>/dev/null || echo offline)"; }
 alias ubuntu='proot-distro login ubuntu'
 alias startssh='sshd && echo "SSH is on, port 8022"'
@@ -170,7 +170,7 @@ fi
 # Cardputer flasher: serves ~/flasher on port 8090 and opens it in the browser
 flasher() {
   [ -f "$HOME/flasher/flasher.html" ] || { echo "No flasher page yet. Run the restore paste again."; return 1; }
-  pgrep -f "http.server 8090" >/dev/null 2>&1 || (cd "$HOME/flasher" && nohup python3 -m http.server 8090 >"$HOME/flasher.log" 2>&1 &)
+  pgrep -f "http.server 8090" >/dev/null 2>&1 || (cd "$HOME/flasher" && nohup python3 -m http.server 8090 --bind 127.0.0.1 >"$HOME/flasher.log" 2>&1 &)
   sleep 2; termux-open-url "http://localhost:8090/flasher.html"
 }
 [ -f "$HOME/.config/broot/launcher/bash/br" ] && source "$HOME/.config/broot/launcher/bash/br"
@@ -183,7 +183,7 @@ ok "Your aliases: update, py, serve, myip, ubuntu, startssh, stopssh, t, ta, tls
 
 cat >"$HOME/cheatsheet.txt" <<'CHEAT'
 === TERMUX CHEAT SHEET ===
-DAILY USE:  update = update all packages   py = Python   serve = web server port 8080   myip = your IP
+DAILY USE:  update = update all packages   py = Python   serve = web server port 8080 (this phone only)   myip = your IP
 LINUX:      ubuntu = enter Ubuntu   exit = leave Ubuntu   desk = XFCE desktop in Termux:X11
 SSH:        startssh = start SSH (port 8022)   stopssh = stop SSH
 TMUX:       t = open tmux   ta = attach   tls = list sessions

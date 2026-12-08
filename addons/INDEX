@@ -82,7 +82,7 @@ group: job
 
 name: dropwatch
 short: auto-handles downloads
-long: Watches Download and handles new files for you: scripts become commands (never run), APKs get scanned. Every change has Undo.
+long: Watches Download and handles new files for you: scripts become commands once you tap Install (never run), APKs get scanned. Every change has Undo.
 example: dropwatch rules
 level: comfortable
 group: files
