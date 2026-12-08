@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # restore-check.sh — shows what restore.sh brought back. Reads only; changes nothing.
-# Paste:  bash -c 'curl -fsSL "$0" | bash' https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/full/tools/restore-check.sh
+# Paste:  bash -c 'curl -fsSL "$0" | bash' https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/full-good-2026-12-07/tools/restore-check.sh
 G='\033[1;32m'; Y='\033[1;33m'; C='\033[1;36m'; N='\033[0m'
 P="${PREFIX:-/data/data/com.termux/files/usr}"
 OKS=0; BAD=()

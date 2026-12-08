@@ -1,14 +1,15 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # restore.sh — puts Shayn's Termux back on a fresh install (Lumen, Dec 2026).
 # Safe to run again: anything already back is skipped. Log: ~/restore.log
-# Paste:  bash -c 'f=$(mktemp); curl -fsSL "$0" -o "$f" && bash "$f"' https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/full/restore.sh
+# RESTORE POINT, Dec 7 2026 (frozen copy of full; don't push changes here, push them to full)
+# Paste:  bash -c 'f=$(mktemp); curl -fsSL "$0" -o "$f" && bash "$f"' https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/full-good-2026-12-07/restore.sh
 #   RESTORE_GITHUB=yes|no   answer the GitHub question ahead of time
 #   RESTORE_SKIP="desktop ubuntu pip"   leave out the big parts
 #   RESTORE_BRANCH=name   rebuild from another saved copy (default below)
 # Restore points: branches named full-good-DATE are frozen copies of "full" from a night the phone
 # was known good. Their restore.sh defaults to their own branch, so every file comes from that night.
 
-BRANCH="${RESTORE_BRANCH:-full}"
+BRANCH="${RESTORE_BRANCH:-full-good-2026-12-07}"   # restore point: the phone as it stood on Dec 7, 2026
 RAW="https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/$BRANCH"
 TOOLKIT_REPO="shaynhahm-lgtm/termux-toolkit"
 TK="$HOME/termux-toolkit"
