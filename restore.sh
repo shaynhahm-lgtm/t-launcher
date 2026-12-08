@@ -4,8 +4,12 @@
 # Paste:  bash -c 'f=$(mktemp); curl -fsSL "$0" -o "$f" && bash "$f"' https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/full/restore.sh
 #   RESTORE_GITHUB=yes|no   answer the GitHub question ahead of time
 #   RESTORE_SKIP="desktop ubuntu pip"   leave out the big parts
+#   RESTORE_BRANCH=name   rebuild from another saved copy (default below)
+# Restore points: branches named full-good-DATE are frozen copies of "full" from a night the phone
+# was known good. Their restore.sh defaults to their own branch, so every file comes from that night.
 
-RAW="https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/full"
+BRANCH="${RESTORE_BRANCH:-full}"
+RAW="https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/$BRANCH"
 TOOLKIT_REPO="shaynhahm-lgtm/termux-toolkit"
 TK="$HOME/termux-toolkit"
 LOG="$HOME/restore.log"
@@ -191,6 +195,8 @@ TMUX:       t = open tmux   ta = attach   tls = list sessions
 NETWORKING: nmap = scan networks   ssh = connect remote   netkey = network scanner menu
 LAUNCHER:   t-launcher = color-coded file launcher   pkgkey   fkey   cheat = this sheet
 CARDPUTER:  flasher = open the Cardputer flasher page (plug the Cardputer in with USB-C first)
+SECURITY:   securefront = phone privacy check   injscan-web = AI-trick scanner page   injscan --demo
+            sukey = Shizuku powers (Shizuku app must be started)   dropwatch pending / approve
 BACKUP:     toolkit-sync = save your setup to your private GitHub toolkit
 CHEAT
 ok "Cheat sheet (type: cheat)"
@@ -221,7 +227,7 @@ say "t-launcher (your full copy, every add-on)"
 f="$(mktemp)"
 KEEPMOD=0   # dev mode already on: like t-launcher's own Update, leave files you changed alone
 [ -x "$PREFIX/bin/t-launcher" ] && [ "$(bash "$PREFIX/bin/t-launcher" --dev status 2>/dev/null)" = on ] && KEEPMOD=1
-if curl -fsSL "$RAW/install.sh" -o "$f" && T_KEEP_MODIFIED="$KEEPMOD" bash "$f" --addons </dev/null >>"$LOG" 2>&1; then
+if curl -fsSL "$RAW/install.sh" -o "$f" && T_BRANCH="$BRANCH" T_KEEP_MODIFIED="$KEEPMOD" bash "$f" --addons </dev/null >>"$LOG" 2>&1; then
   ok "t-launcher full + add-ons: $(ls "$HOME/bin" 2>/dev/null | grep -xE 'dropwatch|cardkey|netkey|offset|tdoctor|clipkey|talk|sukey|cleankey|recentkey|storekey|boxkey' | tr '\n' ' ')"
 else
   miss "t-launcher (install failed; see ~/restore.log)"
@@ -242,6 +248,47 @@ if curl -fsSL "$RAW/tools/flasher.html" -o "$HOME/flasher/flasher.html.part" && 
 else
   rm -f "$HOME/flasher/flasher.html.part"; miss "Cardputer flasher page (download failed; run this again)"
 fi
+
+# ---------------------------------------------------------------- 7c. sukey's rish, dropwatch
+# rish only starts through sh on this phone, so sukey 1.1 keeps it as rish.real behind a small
+# wrapper; running sukey once turns an older copy into that. After a wipe there is no rish yet:
+# it comes from the Shizuku app, so that part is "sukey setup" once Shizuku is installed and started.
+say "sukey (Shizuku) and dropwatch"
+if [ -x "$HOME/bin/sukey" ]; then
+  bash "$HOME/bin/sukey" version </dev/null >>"$LOG" 2>&1
+  SK="$HOME/.local/share/sukey"
+  if [ -f "$SK/rish" ] && grep -q 'rish\.real' "$SK/rish" 2>/dev/null && [ -f "$SK/rish_shizuku.dex" ]; then ok "sukey's rish (runs through sh)"
+  else miss "sukey: install Shizuku, tap Start in it, then run: sukey setup"; fi
+fi
+# A dropwatch from before this restore keeps running its old code until restarted
+if [ -x "$HOME/bin/dropwatch" ] && "$HOME/bin/dropwatch" status 2>/dev/null </dev/null | grep -q 'is.*running'; then
+  "$HOME/bin/dropwatch" restart </dev/null >>"$LOG" 2>&1 && ok "dropwatch restarted on the new version"
+fi
+
+# ---------------------------------------------------------------- 7d. Secure Front + injscan, home-screen buttons
+say "Secure Front and the AI-trick scanner (injscan)"
+SEC_OK=1
+f="$(mktemp)"
+if curl -fsSL "$RAW/tools/injscan/install.sh" -o "$f" \
+   && INJSCAN_BASE="$RAW/tools/injscan" bash "$f" </dev/null >>"$LOG" 2>&1; then
+  ok "injscan + scanner page (type: injscan-web) + Share to scan"
+else SEC_OK=""; miss "injscan (install failed; see ~/restore.log)"; fi
+if curl -fsSL "$RAW/tools/securefront/install.sh" -o "$f" \
+   && SECUREFRONT_BASE="$RAW/tools/securefront" bash "$f" </dev/null >>"$LOG" 2>&1; then
+  ok "Secure Front (type: securefront)"
+else SEC_OK=""; miss "Secure Front (install failed; see ~/restore.log)"; fi
+rm -f "$f"
+# Termux:Widget buttons. A button you already have is left as it is.
+mkdir -p "$HOME/.shortcuts"
+for b in SecureFront:securefront Scanner:injscan-web; do
+  name="${b%%:*}"; cmd="$HOME/bin/${b#*:}"
+  [ -e "$HOME/.shortcuts/$name" ] && continue
+  [ -x "$cmd" ] || continue
+  printf '#!/data/data/com.termux/files/usr/bin/bash\n%s\n' "$cmd" >"$HOME/.shortcuts/$name" && chmod 700 "$HOME/.shortcuts/$name"
+done
+if [ -x "$HOME/.shortcuts/SecureFront" ] && [ -x "$HOME/.shortcuts/Scanner" ]; then
+  ok "Home-screen buttons SecureFront and Scanner (add the Termux:Widget widget to see them)"
+else miss "Home-screen buttons (run this again after Secure Front and injscan install)"; fi
 
 # ---------------------------------------------------------------- 8. Ubuntu
 if ! skipping ubuntu; then
@@ -289,12 +336,15 @@ if [ -n "$TK_OK" ] && [ -s "$TK/pip-packages.txt" ] && ! skipping pip && command
   if [ ${#PIP_FAILED[@]} -eq 0 ]; then ok "Python packages"; else miss "Python packages that didn't install: ${PIP_FAILED[*]}"; fi
 fi
 
+# zsh stays the shell (on Dec 7 fish had taken over)
+if command -v zsh >/dev/null && [ "$(readlink "$HOME/.termux/shell" 2>/dev/null)" != "$(command -v zsh)" ]; then chsh -s zsh >>"$LOG" 2>&1; fi
+
 # ---------------------------------------------------------------- summary
 echo
 echo -e "${G}========== RESTORE SUMMARY ==========${N}"
 echo -e "${G}Back:${N}"; printf '  ✓ %s\n' "${BACK[@]}"
 if [ ${#MISSING[@]} -gt 0 ]; then echo -e "${Y}Needs another look:${N}"; printf '  ! %s\n' "${MISSING[@]}"; fi
-echo -e "${C}Apps to install yourself (from GitHub or F-Droid, not Play Store):${N} Termux:API, Termux:X11, Termux:Boot (Fieldkit + dropwatch at startup), Shizuku (then run: sukey setup)"
+echo -e "${C}Apps to install yourself (from GitHub or F-Droid, not Play Store):${N} Termux:API, Termux:X11, Termux:Boot (Fieldkit + dropwatch at startup), Termux:Widget (SecureFront and Scanner buttons), Shizuku (start it, then run: sukey setup)"
 echo -e "${C}Not saved anywhere, so not back:${N} files you had in Termux after Oct 13 that weren't in t-launcher, numbers you typed into Fieldkit, AppImages in appdrop, your Ubuntu's insides"
 echo -e "\nClose Termux all the way and open it again. Then type: ${G}cheat${N}"
 echo "restore finished $(date)" >>"$LOG"

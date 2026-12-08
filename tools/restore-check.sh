@@ -54,6 +54,18 @@ grep -qx 'DEV=1' "$HOME/.config/t-launcher/settings" 2>/dev/null; row "dev mode"
 f=(); [ -s "$HOME/flasher/flasher.html" ] || f+=("no page"); grep -q '^flasher()' "$HOME/.zshrc" 2>/dev/null || f+=("no flasher command")
 [ ${#f[@]} -eq 0 ]; row flasher $? "$([ ${#f[@]} -eq 0 ] && echo 'page + flasher command' || printf '%s, ' "${f[@]}" | sed 's/, $//')"
 
+# security kit from Dec 7: Secure Front, injscan, the fixed dropwatch, home-screen buttons
+s=(); [ -x "$HOME/bin/securefront" ] || s+=("no securefront"); [ -x "$HOME/bin/injscan" ] || s+=("no injscan")
+[ -x "$HOME/bin/injscan-web" ] || s+=("no injscan-web")
+grep -q '^VERSION="1\.[1-9]' "$HOME/bin/dropwatch" 2>/dev/null || s+=("old dropwatch")
+[ ${#s[@]} -eq 0 ]; row security $? "$([ ${#s[@]} -eq 0 ] && echo 'Secure Front, injscan + page, dropwatch 1.1' || printf '%s, ' "${s[@]}" | sed 's/, $//')"
+b="$(missing_of "$HOME/.shortcuts/SecureFront" "$HOME/.shortcuts/Scanner")"
+[ -z "$b" ]; row buttons $? "$([ -z "$b" ] && echo 'SecureFront + Scanner (Termux:Widget)' || echo "missing: $b")"
+SK="$HOME/.local/share/sukey"
+if [ -f "$SK/rish" ] && grep -q 'rish\.real' "$SK/rish" 2>/dev/null && [ -f "$SK/rish.real" ] && [ -f "$SK/rish_shizuku.dex" ]; then row sukey 0 "rish set up (runs through sh)"
+elif [ -f "$SK/rish" ]; then row sukey 1 "old rish layout: run  sukey version  once"
+else row sukey 1 "not set up: start Shizuku, then  sukey setup"; fi
+
 u=0; for d in "$P/var/lib/proot-distro/containers/ubuntu" "$P/var/lib/proot-distro/installed-rootfs/ubuntu"; do [ -d "$d" ] && u=1; done
 [ "$u" = 1 ]; row ubuntu $? "$([ "$u" = 1 ] && echo installed || echo 'not installed')"
 

@@ -16,7 +16,7 @@
 set -o pipefail
 shopt -u patsub_replacement 2>/dev/null || true
 
-VERSION="1.0"
+VERSION="1.1"
 SHIZUKU_PKG="moe.shizuku.privileged.api"
 FORK_URL="https://github.com/thedjchi/Shizuku/releases"
 PLAY_URL="https://play.google.com/store/apps/details?id=moe.shizuku.privileged.api"
@@ -25,6 +25,7 @@ ADBLOCK_DNS="dns.adguard-dns.com"
 SUKEY_HOME="${SUKEY_HOME:-$HOME/.local/share/sukey}"
 RISH="$SUKEY_HOME/rish"
 DEX="$SUKEY_HOME/rish_shizuku.dex"
+RISH_REAL="$SUKEY_HOME/rish.real"   # Shizuku's own rish; $RISH is a small wrapper that runs it with sh
 LOG="$SUKEY_HOME/history.log"
 BIN="${SUKEY_BIN:-$HOME/bin}"
 SHARED="${SUKEY_SHARED:-/storage/emulated/0}"
@@ -164,6 +165,21 @@ pick_multi() { # stdin: lines → stdout: chosen lines
 # ── Privileged shell plumbing ────────────────────────────────────────────
 rish_ok() { [ -x "$RISH" ] && [ -f "$DEX" ]; }
 
+# On some phones (seen on a Galaxy S26, Dec 2026) Shizuku's rish won't start when run directly,
+# only through sh. So sukey keeps it as rish.real and $RISH is a wrapper that runs it with sh.
+# rish finds its dex next to itself, so both stay in $SUKEY_HOME.
+write_rish_wrapper() {
+  printf '#!/data/data/com.termux/files/usr/bin/sh\n# sukey rish wrapper: Shizuku'"'"'s rish only starts through sh on some phones\nexport RISH_APPLICATION_ID=com.termux\nexec sh "%s" "$@"\n' "$RISH_REAL" >"$RISH.tmp" \
+    && chmod 700 "$RISH.tmp" && mv -f "$RISH.tmp" "$RISH"
+}
+# Older setups have Shizuku's rish itself at $RISH: move it to rish.real and put the wrapper in.
+# A wrapper that already runs rish.real (yours or ours) is left as it is.
+rish_wrap() {
+  [ -f "$RISH" ] || return 0
+  grep -q 'rish\.real' "$RISH" 2>/dev/null && return 0
+  mv -f "$RISH" "$RISH_REAL" && chmod 700 "$RISH_REAL" && write_rish_wrapper
+}
+
 priv() { # run a command string as uid 2000 (non-interactive)
   rish_ok || die "rish isn't set up yet — run: sukey setup"
   "$RISH" -c "$*" </dev/null
@@ -263,8 +279,9 @@ install_rish() {
     rm -rf "$tmp"; return 1
   fi
   # Point rish at Termux, and make the dex read-only (Android 14+ refuses writable dex)
-  sed 's/"PKG"/"com.termux"/' "$tmp/rish" >"$RISH"
-  chmod 700 "$RISH"
+  sed 's/"PKG"/"com.termux"/' "$tmp/rish" >"$RISH_REAL"
+  chmod 700 "$RISH_REAL"
+  write_rish_wrapper
   rm -f "$DEX"; cp "$tmp/rish_shizuku.dex" "$DEX"; chmod 400 "$DEX"
   rm -rf "$tmp"
   # Plain `rish` command too
@@ -710,6 +727,7 @@ EOF
 
 main() {
   local c=${1:-menu}
+  rish_wrap 2>/dev/null
   [ $# -gt 0 ] && shift
   case $c in
     menu)              cmd_menu ;;
