@@ -1,0 +1,770 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────
+#  tripwire — honeypot + new-app alarm for Termux (part of Secure Front)
+#
+#  1. Decoy files full of FAKE passwords (random every time, never
+#     real ones). If anything opens, changes, moves or deletes one,
+#     your phone buzzes with an alert.
+#  2. New-app watch: every app that shows up after today gets an
+#     alert, louder if it came from an APK file, USB, an unknown
+#     source, or matches a known spyware name. Also flags apps that
+#     newly get "Install unknown apps", and APK files landing in
+#     Download.
+#
+#  Look-only: it never uninstalls, blocks or changes an app.
+#  Alerts stay on the phone (termux-notification). Nothing is sent anywhere.
+#
+#    tripwire            status
+#    tripwire on | off   start / stop watching (on also sets up)
+#    tripwire demo       watch an alert fire on a practice decoy + a fake spy app
+#    tripwire alerts     what it caught
+#    tripwire apps       new apps it has seen
+#    tripwire peek       look at a decoy without setting it off
+#    tripwire replant    fresh decoys (new fake passwords)
+#    tripwire check      one check now (the 15-minute backup job runs this)
+# ─────────────────────────────────────────────────────────────
+set -u
+export LC_ALL=C
+VERSION="1.0"
+HERE="$(readlink -f "${BASH_SOURCE[0]}")"
+
+DATA="${TRIPWIRE_HOME:-$HOME/.tripwire}"
+BIN="${TRIPWIRE_BIN:-$HOME/bin}"
+SELF="$BIN/tripwire"
+DL="${TRIPWIRE_DL:-$HOME/storage/downloads}"
+SF_IOC="${SECUREFRONT_HOME:-$HOME/.securefront}/stalkerware-ioc.yaml"
+DECOYS="$DATA/decoys"          # path \t inode size mtime mode
+APPS="$DATA/apps.known"        # pkg \t installer
+UNKNOWN_OK="$DATA/install-ok.known"
+APKS="$DATA/apks.seen"
+ALERTS="$DATA/alerts.log"
+UNSEEN="$DATA/alerts.unseen"
+LOG="$DATA/watch.log"
+PIDFILE="$DATA/watch.pid"
+IPIDFILE="$DATA/inotify.pid"
+QUIET_UNTIL="$DATA/quiet-until"
+EVIDENCE="$DATA/evidence"
+JOB="$DATA/job.sh"
+JOB_ID=4747
+BOOT="$HOME/.termux/boot/tripwire"
+
+TICK="${TRIPWIRE_TICK:-60}"              # seconds between file / APK checks
+APPS_EVERY="${TRIPWIRE_APPS_EVERY:-600}" # seconds between app-list checks
+ARM_DELAY="${TRIPWIRE_ARM_DELAY:-20}"    # ignore the first seconds after planting (other tools peek at new files)
+REPEAT=60                                # one alert per decoy per minute
+
+if [[ -t 1 ]]; then
+  G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' C=$'\e[36m' D=$'\e[2m' B=$'\e[1m' N=$'\e[0m'
+else
+  G='' Y='' R='' C='' D='' B='' N=''
+fi
+QUIET=0
+DEMO=0
+
+say()  { (( QUIET )) || printf '%s\n' "$*"; }
+now()  { date +%s; }
+stamp(){ date '+%Y-%m-%d %H:%M:%S'; }
+hhmm() { date '+%-I:%M %p'; }
+pretty(){ local p="$1"; printf '%s' "${p/#"$HOME"/\~}"; }
+mkdirs(){ mkdir -p "$DATA" "$EVIDENCE"; chmod 700 "$DATA" 2>/dev/null; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+pm_cmd() {
+  if have pm; then echo pm
+  elif [[ -x /system/bin/pm ]]; then echo /system/bin/pm
+  fi
+}
+
+find_rish() {
+  local c
+  for c in "${TRIPWIRE_RISH:-}" "$HOME/.local/share/sukey/rish" "$(command -v rish 2>/dev/null)" "$HOME/bin/rish"; do
+    [[ -n $c && -f $c && -x $c ]] && { printf '%s' "$c"; return 0; }
+  done
+  return 1
+}
+
+# Runs a read-only command as Shizuku's shell. Fails quietly if Shizuku isn't running.
+rish_run() {
+  local r; r="$(find_rish)" || return 1
+  RISH_APPLICATION_ID=com.termux timeout "${2:-20}" "$r" -c "$1" </dev/null 2>/dev/null
+}
+rish_ok() {
+  local o; o="$(rish_run 'id -u' 10)" || return 1
+  o="$(tail -n1 <<<"$o" | tr -dc 0-9)"
+  [[ $o == 2000 || $o == 0 ]]
+}
+
+# ── alerts ───────────────────────────────────────────────────
+# notify LEVEL TITLE TEXT [package]   LEVEL: loud | soft
+notify() {
+  local level="$1" title="$2" text="$3" pkg="${4:-}"
+  (( DEMO )) && { title="DEMO: $title"; pkg=""; }
+  have termux-notification || return 0
+  local args=(--id "tripwire-$RANDOM" --group tripwire --title "$title" --content "$text"
+              --action "am start -n com.termux/com.termux.app.TermuxActivity")
+  if [[ $level == loud ]]; then
+    # shellcheck disable=SC2054  # commas are the vibrate pattern
+    args+=(--priority high --vibrate 600,250,600,250,600 --sound)
+  else
+    args+=(--priority default)
+  fi
+  if [[ -n $pkg ]]; then
+    args+=(--button1 "App info" --button1-action "am start -a android.settings.APPLICATION_DETAILS_SETTINGS -d package:$pkg")
+  fi
+  args+=(--button2 "Open Termux" --button2-action "am start -n com.termux/com.termux.app.TermuxActivity")
+  # timeout: termux-api hangs forever if the Termux:API app is missing
+  timeout 15 termux-notification "${args[@]}" >/dev/null 2>&1 </dev/null &
+}
+
+# record KIND MESSAGE [detail lines]
+record() {
+  mkdirs
+  local kind="$1" msg="$2" det="${3:-}"
+  (( DEMO )) && msg="DEMO: $msg"
+  {
+    printf '%s\t%s\t%s\n' "$(stamp)" "$kind" "$msg"
+    [[ -n $det ]] && sed 's/^/\t\t  /' <<<"$det"
+  } >>"$ALERTS"
+  (( DEMO )) || echo x >>"$UNSEEN"
+}
+
+quiet_now() {
+  [[ -f $QUIET_UNTIL ]] || return 1
+  local t; t="$(<"$QUIET_UNTIL")"
+  [[ $t =~ ^[0-9]+$ ]] && (( $(now) < t ))
+}
+hush() { mkdirs; echo $(( $(now) + $1 )) >"$QUIET_UNTIL"; }
+
+# What was running when a decoy was touched. Best guess, not proof.
+who_was_it() {
+  local f="$1" out="" p l fg
+  # A Termux program still holding it open names itself.
+  local real fd; real="$(readlink -f -- "$f")"
+  for p in /proc/[0-9]*; do
+    for fd in "$p"/fd/*; do
+      l="$(readlink -- "$fd" 2>/dev/null)" || continue
+      if [[ $l == "$f" || $l == "$real" ]]; then
+        out+="Had it open: $(tr '\0' ' ' <"$p/cmdline" 2>/dev/null | cut -c1-120) (pid ${p#/proc/})"$'\n'
+        break
+      fi
+    done
+  done
+  # Everything running in Termux right now (only Termux and root can read your Termux home).
+  # newest first: whatever just started is the likeliest snoop
+  local procs
+  procs="$(ps -A -o etimes=,pid=,args= 2>/dev/null || ps -o etimes=,pid=,args= 2>/dev/null)"
+  procs="$(sort -n <<<"$procs" \
+           | grep -vE '([^ ]*/)?tripwire( |$)|inotifywait|termux-notification|termux-api|TermuxApi|\[[^]]*\]$' \
+           | grep -vE '^ *[0-9]+ +[0-9]+ +([^ ]*/)?(sleep|ps|grep|sed|sort|cut|tr|timeout|awk|head|dumpsys|rish|sh -c dumpsys)( |$)' \
+           | grep -vE '^ *[0-9]+ +[0-9]+ +(-?/[^ ]*/)?-?(bash|zsh|sh|login)$' | head -n 6 \
+           | awk '{ t = $1; $1 = ""; sub(/^ +/, ""); printf "  %s  (started %ss earlier)\n", substr($0, 1, 100), t }')"
+  [[ -n $procs ]] && out+="Running in Termux then (newest first):"$'\n'"$procs"$'\n'
+  # The app on screen (needs Shizuku running).
+  if fg="$(rish_run "dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity'" 8)" && [[ -n $fg ]]; then
+    fg="$(grep -oE '[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+/' <<<"$fg" | head -n1)"
+    [[ -n $fg ]] && out+="App on screen then: ${fg%/}"$'\n'
+  fi
+  printf '%s' "$out"
+}
+
+# ── decoys ───────────────────────────────────────────────────
+rand_pw() {
+  local chars='ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789' n="${1:-12}" s="" i
+  local sym='!#$%&*?@'
+  for ((i = 0; i < n; i++)); do s+="${chars:RANDOM % ${#chars}:1}"; done
+  s+="${sym:RANDOM % ${#sym}:1}$((RANDOM % 90 + 10))"
+  printf '%s' "$s"
+}
+rand_user() {
+  local w=(cedar river falcon granite harbor maple summit copper ridge timber canyon birch)
+  printf '%s%s%02d' "${w[RANDOM % ${#w[@]}]}" "${1:-}" $((RANDOM % 100))
+}
+
+decoy_text() {  # decoy_text [epoch it was "last updated"]
+  local u; u="$(rand_user)"
+  cat <<EOF
+LOGINS - keep this safe!!
+updated $(date -d "@${1:-$(now)}" '+%-m/%-d/%y' 2>/dev/null || date '+%-m/%-d/%y')
+
+Bank (checking + savings)
+  user: $u
+  pass: $(rand_pw 11)
+  PIN:  $((RANDOM % 9000 + 1000))
+
+Credit union app
+  user: $(rand_user .)
+  pass: $(rand_pw 10)
+
+Email
+  $(rand_user .)@gmail.com
+  pass: $(rand_pw 13)
+  recovery code: $(rand_pw 6)-$(rand_pw 6)
+
+PayPal / Venmo
+  same email as above
+  pass: $(rand_pw 12)
+
+Amazon
+  pass: $(rand_pw 10)
+
+Home Wi-Fi
+  network: $(rand_user)-5G
+  pass: $(rand_pw 14)
+
+Phone backup PIN: $((RANDOM % 900000 + 100000))
+EOF
+}
+
+default_decoys() {
+  printf '%s\n' "$HOME/passwords.txt"
+  [[ -d $DL ]] && printf '%s\n' "$(readlink -f "$DL")/Bank logins.txt"
+}
+
+statline() {  # how a decoy looks, without opening it. Shared storage (FUSE) gets size + time only,
+              # because its inode numbers can change after a reboot.
+  case "$(readlink -f -- "$1" 2>/dev/null)" in
+    /storage/*|/sdcard/*|/mnt/*) stat -c '%s %Y' -- "$1" 2>/dev/null ;;
+    *) stat -c '%i %s %Y %a' -- "$1" 2>/dev/null ;;
+  esac
+}
+
+# plant FILE: write fresh fake logins and remember how it looks
+plant() {
+  local f="$1" tmp ts
+  mkdirs
+  mkdir -p -- "$(dirname -- "$f")" 2>/dev/null || return 1
+  tmp="$(dirname -- "$f")/.tw.$$"
+  # dated weeks back so it doesn't look brand new
+  ts=$(( $(now) - 86400 * (20 + RANDOM % 60) ))
+  decoy_text "$ts" >"$tmp" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
+  mv -f -- "$tmp" "$f" || return 1
+  touch -d "@$ts" -- "$f" 2>/dev/null
+  local s; s="$(statline "$f")"
+  { grep -vF -- "$f"$'\t' "$DECOYS" 2>/dev/null; printf '%s\t%s\n' "$f" "$s"; } >"$DECOYS.tmp"
+  mv -f "$DECOYS.tmp" "$DECOYS"
+}
+
+decoy_paths() { [[ -f $DECOYS ]] && cut -f1 "$DECOYS"; }
+
+plant_all() {
+  local f n=0
+  hush "$ARM_DELAY"
+  if [[ ! -s $DECOYS ]]; then
+    while IFS= read -r f; do plant "$f" && n=$((n + 1)); done < <(default_decoys)
+  else
+    while IFS= read -r f; do plant "$f" && n=$((n + 1)); done < <(decoy_paths)
+  fi
+  return 0
+}
+
+# Something touched a decoy. EV = opened | changed | gone
+trip() {
+  local f="$1" ev="$2" name last key
+  [[ $ev == changed && ! -e $f ]] && ev=gone
+  name="${f##*/}"
+  key="$DATA/.last-$(printf '%s' "$f" | cksum | cut -d' ' -f1)"
+  last="$(cat "$key" 2>/dev/null || echo 0)"
+  if [[ $ev == opened ]] && (( $(now) - last < REPEAT )); then return 0; fi
+  echo "$(now)" >"$key"
+
+  local who where what
+  who="$(who_was_it "$f")"
+  where="$(pretty "$f")"
+  case "$ev" in
+    opened)  what="was opened" ;;
+    changed) what="was changed" ;;
+    gone)    what="was deleted or moved" ;;
+  esac
+  local first=""; [[ -n $who ]] && first="$(grep -m1 -E 'App on screen|Had it open' <<<"$who" | sed 's/ (pid.*//')"
+  record TRIPWIRE "$where $what" "$who"
+  notify loud "Tripwire: $name $what" "$(hhmm). ${first:+$first. }Not you? Open Termux and type: tripwire alerts"
+  say "${R}${B}TRIPPED${N} $where $what"
+  [[ -n $who ]] && say "${D}$who${N}"
+
+  if [[ $ev != opened ]]; then
+    # keep what it became, then set a fresh one
+    [[ -f $f ]] && cp -p -- "$f" "$EVIDENCE/$(date +%Y%m%d-%H%M%S)-$name" 2>/dev/null
+    hush 5
+    plant "$f" && say "  fresh decoy put back at $where"
+  fi
+}
+
+# Compare each decoy to how we left it (stat only, never opens it).
+check_decoys() {
+  [[ -s $DECOYS ]] || return 0
+  quiet_now && return 0
+  local f s now_s
+  while IFS=$'\t' read -r f s; do
+    [[ -n $f ]] || continue
+    if [[ ! -e $f ]]; then trip "$f" gone; continue; fi
+    now_s="$(statline "$f")"
+    # inode or size or mtime or mode differ = changed (some tools copy-and-replace)
+    [[ $now_s == "$s" ]] || trip "$f" changed
+  done < <(cat "$DECOYS")
+}
+
+# ── apps ─────────────────────────────────────────────────────
+# prints: pkg <tab> installer     (from Shizuku if it's running, else plain Termux)
+list_apps() {
+  local out="" pm
+  if out="$(rish_run 'pm list packages -3 -i' 60)" && grep -q '^package:' <<<"$out"; then
+    echo shizuku >"$DATA/apps.source"
+  else
+    pm="$(pm_cmd)"
+    out=""
+    if [[ -n $pm ]]; then
+      out="$(timeout 60 "$pm" list packages -3 -i 2>/dev/null </dev/null)"
+      grep -q '^package:' <<<"$out" || out="$(timeout 60 "$pm" list packages -3 2>/dev/null </dev/null)"
+    fi
+    grep -q '^package:' <<<"$out" || return 1
+    echo "plain Termux" >"$DATA/apps.source"
+  fi
+  sed -nE 's/^package:([A-Za-z0-9_.]+)( +installer=([^ ]*))?.*/\1\t\3/p' <<<"$out" | sort -u
+}
+
+where_from() {  # installer -> words, level
+  case "$1" in
+    com.android.vending)                 echo "Play Store|soft" ;;
+    com.sec.android.app.samsungapps)     echo "Galaxy Store|soft" ;;
+    org.fdroid.fdroid|org.fdroid.basic)  echo "F-Droid|soft" ;;
+    com.aurora.store)                    echo "Aurora Store|soft" ;;
+    dev.imranr.obtainium)                echo "Obtainium|soft" ;;
+    com.amazon.venezia)                  echo "Amazon Appstore|soft" ;;
+    com.google.android.packageinstaller|com.android.packageinstaller|com.samsung.android.packageinstaller)
+                                         echo "an APK file (sideloaded)|loud" ;;
+    com.android.shell)                   echo "USB / wireless debugging|loud" ;;
+    ""|null)                             echo "unknown source|loud" ;;
+    *)                                   echo "another app ($1)|loud" ;;
+  esac
+}
+
+spy_name() {  # pkg -> spyware family name from Secure Front's list, if any
+  [[ -f $SF_IOC ]] || return 1
+  awk -v p="$1" '
+    /^- name:/ { sub(/^- name:[ \t]*/, ""); cur = $0; inp = 0; next }
+    /^  packages:[ \t]*$/ { inp = 1; next }
+    inp && /^  -[ \t]/ { x = $0; sub(/^  -[ \t]*/, "", x); sub(/[ \t]+$/, "", x); if (x == p) { print cur; exit 0 } ; next }
+    { inp = 0 }' "$SF_IOC" | head -n1 | grep .
+}
+
+app_details() {  # extra facts about one app, through Shizuku
+  rish_run "dumpsys package $1 | grep -m4 -E 'firstInstallTime|installInitiatingPackageName|installerPackageName|versionName'" 15 \
+    | sed -E 's/^ +//'
+}
+
+# new_app PKG INSTALLER
+new_app() {
+  local p="$1" inst="$2" wf words level spy="" det
+  wf="$(where_from "$inst")"; words="${wf%|*}"; level="${wf#*|}"
+  if spy="$(spy_name "$p")"; then
+    level=loud
+  else spy=""; fi
+  [[ $p =~ ^(com\.termux(\.[A-Za-z0-9_.]+)?|moe\.shizuku\.privileged\.api)$ ]] && level=soft
+  det="Package: $p"$'\n'"Came from: $words"
+  [[ -n $spy ]] && det+=$'\n'"Matches known spyware: $spy (Secure Front's list)"
+  local extra; extra="$(app_details "$p")" && [[ -n $extra ]] && det+=$'\n'"$extra"
+  record NEW-APP "$p from $words${spy:+. MATCHES KNOWN SPYWARE: $spy}" "$det"
+  if [[ -n $spy ]]; then
+    notify loud "SPYWARE? New app matches $spy" "$p, from $words. Tap App info to see it. Then: securefront check" "$p"
+    say "${R}${B}NEW APP${N} $p ${R}($words) matches known spyware: $spy${N}"
+  elif [[ $level == loud ]]; then
+    notify loud "New app from $words" "$p. If you didn't install it, tap App info and look. Then: securefront check" "$p"
+    say "${R}${B}NEW APP${N} $p ${R}($words)${N}"
+  else
+    notify soft "New app: $p" "From $words. Not yours? Tap App info." "$p"
+    say "${Y}new app${N} $p ($words)"
+  fi
+}
+
+lock()   { mkdir "$DATA/.lock" 2>/dev/null && return 0
+           local age=$(( $(now) - $(stat -c %Y "$DATA/.lock" 2>/dev/null || echo 0) ))
+           (( age > 300 )) && { rmdir "$DATA/.lock" 2>/dev/null; mkdir "$DATA/.lock" 2>/dev/null; }; }
+unlock() { rmdir "$DATA/.lock" 2>/dev/null; }
+
+# check_apps [--baseline]
+check_apps() {
+  mkdirs
+  local cur
+  if ! cur="$(list_apps)" || [[ -z $cur ]]; then
+    # Shizuku is often still starting right after a boot, so only speak up after an hour of failing,
+    # and at most once a day.
+    local mark="$DATA/.no-apps-notice" since="$DATA/.no-apps-since"
+    [[ -f $since ]] || touch "$since"
+    if (( $(now) - $(stat -c %Y "$since") > 3600 )) && \
+       { [[ ! -f $mark ]] || (( $(now) - $(stat -c %Y "$mark") > 86400 )); }; then
+      touch "$mark"
+      notify soft "Tripwire can't see your app list" "Start Shizuku (or type: sukey start) so the new-app watch can work."
+    fi
+    say "${Y}Can't read the app list right now.${N} Start Shizuku (sukey start) and the app watch picks up."
+    return 1
+  fi
+  if [[ ${1:-} == --baseline || ! -s $APPS ]]; then
+    rm -f "$DATA/.no-apps-since"
+    printf '%s\n' "$cur" >"$APPS"
+    say "  ${G}✓${N} app watch: $(wc -l <"$APPS") apps on the phone now are your starting list"
+  else
+    rm -f "$DATA/.no-apps-since"
+    local new gone n
+    new="$(join -t $'\t' -v1 <(printf '%s\n' "$cur" | sort -t $'\t' -k1,1) <(sort -t $'\t' -k1,1 "$APPS"))"
+    gone="$(join -t $'\t' -v2 <(printf '%s\n' "$cur" | sort -t $'\t' -k1,1) <(sort -t $'\t' -k1,1 "$APPS") | cut -f1)"
+    n="$(grep -c . <<<"$new")"
+    if (( n > 15 )); then
+      record NOTE "App list jumped by $n at once (likely a different view of the list, not $n installs). Saved as the new starting list. Run: securefront check"
+      notify soft "Tripwire: app list changed a lot" "$n apps showed up at once. Worth a securefront check."
+    elif [[ -n $new ]]; then
+      local p i
+      while IFS=$'\t' read -r p i; do [[ -n $p ]] && new_app "$p" "$i"; done <<<"$new"
+    fi
+    [[ -n $gone ]] && while IFS= read -r p; do [[ -n $p ]] && printf '%s\tremoved\t%s\n' "$(stamp)" "$p" >>"$DATA/apps.removed"; done <<<"$gone"
+    printf '%s\n' "$cur" >"$APPS"
+  fi
+  check_install_ok "${1:-}"
+}
+
+# Apps allowed to "Install unknown apps" (needs Shizuku). A new one = someone set up sideloading.
+check_install_ok() {
+  local cur
+  cur="$(rish_run 'appops query-op --user 0 REQUEST_INSTALL_PACKAGES allow' 20)" || return 0
+  cur="$(grep -E '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' <<<"$cur" | sort -u)"
+  if [[ ${1:-} == --baseline || ! -f $UNKNOWN_OK ]]; then printf '%s\n' "$cur" >"$UNKNOWN_OK"; return 0; fi
+  local p
+  while IFS= read -r p; do
+    [[ -n $p ]] || continue
+    record INSTALL-OK "$p can now install apps (\"Install unknown apps\" was turned on for it)"
+    notify loud "New: $p can install apps" "\"Install unknown apps\" was turned on for it. If that wasn't you, turn it off in App info." "$p"
+    say "${R}${B}INSTALL UNKNOWN APPS${N} turned on for $p"
+  done < <(comm -13 "$UNKNOWN_OK" <(printf '%s\n' "$cur"))
+  printf '%s\n' "$cur" >"$UNKNOWN_OK"
+}
+
+# APK files arriving in Download (names only; tripwire never opens them)
+check_apks() {
+  [[ -d $DL ]] || return 0
+  local cur
+  cur="$(find -L "$DL" -maxdepth 1 -type f \( -iname '*.apk' -o -iname '*.apks' -o -iname '*.xapk' -o -iname '*.apkm' \) -printf '%f\n' 2>/dev/null | sort -u)"
+  if [[ ${1:-} == --baseline || ! -f $APKS ]]; then printf '%s\n' "$cur" >"$APKS"; return 0; fi
+  local f
+  while IFS= read -r f; do
+    [[ -n $f ]] || continue
+    record APK-FILE "App install file landed in Download: $f"
+    notify soft "App install file in Download" "$f. If you didn't download it, delete it before anyone opens it."
+    say "${Y}APK file${N} in Download: $f"
+  done < <(comm -13 "$APKS" <(printf '%s\n' "$cur"))
+  printf '%s\n' "$cur" >"$APKS"
+}
+
+# ── the watcher ──────────────────────────────────────────────
+is_running() {
+  [[ -f $PIDFILE ]] || return 1
+  local pid; pid="$(<"$PIDFILE")"
+  [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null
+}
+
+daemon() {
+  mkdirs
+  echo $$ >"$PIDFILE"
+  QUIET=1
+  local last_apps=0 last_tick=0 line="" part="" f ev no_fuse=0 fails=0
+  trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+  echo "$(stamp) watching (v$VERSION, pid $$)"
+  while :; do
+    [[ -f $PIDFILE && "$(<"$PIDFILE")" == "$$" ]] || { echo "$(stamp) another watcher took over, exiting"; exit 0; }
+    local files=() watch=() p
+    while IFS= read -r p; do [[ -e $p ]] && files+=("$p"); done < <(decoy_paths)
+    for p in "${files[@]}"; do
+      (( no_fuse )) && [[ $p == /storage/* ]] && continue
+      watch+=("$p")
+    done
+    local fifo="" ipid="" started
+    if have inotifywait && (( ${#watch[@]} )) && (( fails < 3 )); then
+      fifo="$DATA/.events"; rm -f "$fifo"; mkfifo "$fifo"
+      exec 3<>"$fifo"; part=""
+      inotifywait -m -q --format '%w|%e' -e open,access,modify,close_write,attrib,move_self,delete_self -- "${watch[@]}" >"$fifo" 2>>"$LOG" &
+      ipid=$!; started=$(now)
+      echo "$ipid" >"$IPIDFILE"
+    fi
+    while :; do
+      if [[ -n $ipid ]]; then
+        # bash keeps a half-read line when read times out; glue it back on
+        if IFS= read -r -t 5 -u 3 line; then
+          line="$part$line"; part=""
+          f="${line%|*}"; ev="${line##*|}"
+          quiet_now && continue
+          case "$ev" in
+            *DELETE_SELF*|*MOVE_SELF*) trip "$f" gone; break ;;
+            *MODIFY*|*CLOSE_WRITE*) trip "$f" changed; break ;;
+            *ATTRIB*) [[ "$(statline "$f")" == "$(grep -F -- "$f"$'\t' "$DECOYS" | cut -f2)" ]] || { trip "$f" changed; break; } ;;
+            *OPEN*|*ACCESS*) trip "$f" opened ;;
+            *IGNORED*) break ;;
+          esac
+        else
+          part+="$line"
+          if ! kill -0 "$ipid" 2>/dev/null; then   # inotifywait died: restart it
+            if (( $(now) - started < 10 )); then
+              fails=$((fails + 1))
+              if (( ! no_fuse )); then no_fuse=1; echo "$(stamp) can't watch opens in shared storage here; Download decoy is checked every ${TICK}s for changes instead"
+              elif (( fails >= 3 )); then echo "$(stamp) can't watch opens at all; checking decoys every ${TICK}s for changes"; fi
+            fi
+            break
+          fi
+        fi
+      else
+        sleep 5 & wait $!
+      fi
+      local t; t="$(now)"
+      if (( t - last_tick >= TICK )); then
+        last_tick=$t
+        [[ -f $PIDFILE && "$(<"$PIDFILE")" == "$$" ]] || break
+        check_decoys
+        check_apks
+        # a decoy that came back (or a new one) needs the watch restarted
+        local want=0; while IFS= read -r p; do [[ -e $p ]] && want=$((want + 1)); done < <(decoy_paths)
+        (( want != ${#files[@]} )) && break
+      fi
+      if (( t - last_apps >= APPS_EVERY )); then
+        last_apps=$t
+        lock && { check_apps >/dev/null; unlock; }
+      fi
+    done
+    [[ -n $ipid ]] && { kill "$ipid" 2>/dev/null; wait "$ipid" 2>/dev/null; exec 3<&-; rm -f "$fifo" "$IPIDFILE"; }
+    sleep 1
+  done
+}
+
+start() {
+  mkdirs
+  if is_running; then
+    show_unseen
+    return 0
+  fi
+  [[ -s $DECOYS ]] || setup_quiet
+  nohup bash "$HERE" _daemon >>"$LOG" 2>&1 </dev/null &
+  disown 2>/dev/null
+  sleep 0.5
+  if is_running; then say "${G}●${N} tripwire is watching"
+  else say "${R}tripwire didn't start${N} (see $(pretty "$LOG"))"; fi
+  show_unseen
+}
+
+stop() {
+  if ! is_running; then say "tripwire isn't running"; rm -f "$PIDFILE"; return 0; fi
+  local pid; pid="$(<"$PIDFILE")"
+  rm -f "$PIDFILE"
+  kill "$pid" 2>/dev/null
+  [[ -f $IPIDFILE ]] && kill "$(<"$IPIDFILE")" 2>/dev/null; rm -f "$IPIDFILE"
+  say "tripwire stopped"
+}
+
+show_unseen() {
+  [[ -t 1 && -s $UNSEEN ]] || return 0
+  local n; n="$(grep -c . "$UNSEEN")"
+  printf '%s\n' "${R}${B}tripwire: $n new alert(s)${N}"
+  grep -v $'^\t' "$ALERTS" | grep -v 'DEMO:' | tail -n "$n" | cut -f1,3 | sed 's/\t/  /;s/^/  /'
+  printf '%s\n' "${D}Details: tripwire alerts${N}"
+  : >"$UNSEEN"
+}
+
+# ── setup ────────────────────────────────────────────────────
+setup_quiet() {
+  mkdirs
+  plant_all
+  check_apks --baseline
+  lock && { check_apps --baseline >/dev/null 2>&1; unlock; }
+}
+
+install_hooks() {
+  # 15-minute backup check that survives Termux being closed and reboots (Termux:API)
+  cat >"$JOB" <<EOF
+#!${PREFIX:-/data/data/com.termux/files/usr}/bin/bash
+export HOME="$HOME" PATH="${PREFIX:-/data/data/com.termux/files/usr}/bin:\$HOME/bin:/system/bin"
+"$SELF" check --quiet
+"$SELF" on --quiet
+EOF
+  chmod 700 "$JOB"
+  if have termux-job-scheduler; then
+    if timeout 20 termux-job-scheduler --job-id "$JOB_ID" --script "$JOB" --period-ms 900000 --persisted true >/dev/null 2>&1 </dev/null; then
+      say "  ${G}✓${N} backup check every 15 minutes, even after a reboot (Termux:API)"
+    else
+      say "  ${Y}!${N} couldn't set the 15-minute backup check (is the Termux:API app installed?)"
+    fi
+  fi
+  # start on phone boot (Termux:Boot)
+  mkdir -p "$HOME/.termux/boot"
+  printf '#!%s/bin/sh\n"$HOME/bin/tripwire" on --quiet\n' "${PREFIX:-/data/data/com.termux/files/usr}" >"$BOOT"
+  chmod 700 "$BOOT"
+  say "  ${G}✓${N} starts when the phone boots (needs the Termux:Boot app, opened once)"
+  # start when Termux opens, and show anything it caught
+  local rc
+  for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    [[ -f $rc ]] || continue
+    grep -q '# tripwire autostart' "$rc" && continue
+    printf '\n# tripwire autostart (honeypot + new-app alarm)\n[ -x "$HOME/bin/tripwire" ] && "$HOME/bin/tripwire" on --quiet\n' >>"$rc"
+  done
+  say "  ${G}✓${N} starts when Termux opens, and tells you what it caught"
+}
+
+turn_on() {
+  mkdirs
+  local fresh=0
+  if [[ ! -s $DECOYS ]]; then
+    fresh=1
+    say "${B}Setting up tripwire${N}"
+    plant_all
+    while IFS= read -r f; do say "  ${G}✓${N} decoy: $(pretty "$f")"; done < <(decoy_paths)
+    [[ -d $DL ]] || say "  ${Y}!${N} no Download decoy: run termux-setup-storage, then: tripwire replant"
+    check_apks --baseline
+    lock; check_apps --baseline; unlock
+    install_hooks
+  fi
+  have inotifywait || say "  ${Y}!${N} inotify-tools missing, so it can only see changes, not opens: pkg install inotify-tools"
+  start
+  if (( fresh )); then
+    say ""
+    say "Try it: ${C}tripwire demo${N}"
+    say "To look at a decoy yourself without setting it off: ${C}tripwire peek${N}"
+  fi
+}
+
+turn_off() {
+  stop
+  have termux-job-scheduler && timeout 20 termux-job-scheduler --cancel --job-id "$JOB_ID" >/dev/null 2>&1 </dev/null
+  rm -f -- "$BOOT"
+  local rc
+  for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+    [[ -f $rc ]] && grep -q '# tripwire autostart' "$rc" && sed -i '/# tripwire autostart/,+1d' "$rc"
+  done
+  say "Off: no watching, no boot start, no 15-minute check. Decoys are left in place (tripwire on to start again)."
+}
+
+status() {
+  echo "${B}tripwire $VERSION${N} — honeypot + new-app alarm"
+  if is_running; then echo "  ${G}●${N} watching (pid $(<"$PIDFILE"))"
+  else echo "  ${R}○${N} not watching. Start: tripwire on"; fi
+  local f
+  while IFS= read -r f; do
+    if [[ -e $f ]]; then echo "  decoy: $(pretty "$f")"; else echo "  ${Y}decoy missing:${N} $(pretty "$f") (tripwire replant)"; fi
+  done < <(decoy_paths)
+  have inotifywait && echo "  sees: opens, reads, changes, deletes" || echo "  ${Y}sees changes and deletes only${N} (pkg install inotify-tools to see opens)"
+  [[ -s $APPS ]] && echo "  apps watched: $(grep -c . "$APPS") (list read via $(cat "$DATA/apps.source" 2>/dev/null || echo ?))"
+  [[ -f $BOOT ]] && echo "  starts at boot: yes (Termux:Boot)"
+  local n=0; [[ -f $ALERTS ]] && n="$(grep -v $'^\t' "$ALERTS" | grep -vc 'DEMO:')"
+  echo "  alerts so far: $n   (tripwire alerts)"
+  show_unseen
+}
+
+alerts() {
+  [[ -s $ALERTS ]] || { echo "No alerts yet."; return 0; }
+  tail -n "${1:-60}" "$ALERTS" | sed -E "s/\t(TRIPWIRE|NEW-APP|INSTALL-OK)\t/  ${R}\1${N}  /; s/\t(APK-FILE|NOTE)\t/  ${Y}\1${N}  /"
+  : >"$UNSEEN"
+}
+
+apps_cmd() {
+  case "${1:-}" in
+    reset) lock; check_apps --baseline; unlock; return ;;
+  esac
+  echo "${B}New apps tripwire has seen${N}"
+  grep -F $'\tNEW-APP\t' "$ALERTS" 2>/dev/null | grep -v DEMO: | cut -f1,3 | sed 's/\t/  /;s/^/  /' || true
+  grep -qF $'\tNEW-APP\t' "$ALERTS" 2>/dev/null || echo "  none since you turned it on"
+  echo "${D}Checking now...${N}"
+  lock; check_apps; unlock
+}
+
+peek() {
+  local f
+  hush 30
+  echo "${D}Alarms paused 30 seconds so you can look.${N}"
+  while IFS= read -r f; do
+    [[ -f $f ]] || continue
+    echo "${C}── $(pretty "$f")${N}"
+    cat -- "$f"
+  done < <(decoy_paths)
+  echo "${D}All fake, made up at random. Don't put real ones in here.${N}"
+}
+
+replant() {
+  [[ -s $DECOYS ]] || { turn_on; return; }
+  local was=0; is_running && was=1 && stop >/dev/null
+  # add the Download decoy if storage was set up later
+  local d; d="$(default_decoys | tail -n1)"
+  [[ $d == */Download/* || $d == */downloads/* ]] && ! grep -qF -- "$d"$'\t' "$DECOYS" && printf '%s\t\n' "$d" >>"$DECOYS"
+  plant_all
+  while IFS= read -r f; do say "  ${G}✓${N} fresh decoy: $(pretty "$f")"; done < <(decoy_paths)
+  (( was )) && start
+}
+
+one_check() {
+  mkdirs
+  check_decoys
+  check_apks
+  lock && { check_apps; unlock; }
+}
+
+# ── demo: a practice decoy and a fake spy app, through the real alert code ──
+demo() {
+  DEMO=1
+  local dir; dir="$(mktemp -d "${TMPDIR:-/tmp}/practice.XXXX")"
+  echo "${B}tripwire demo${N} (practice only; your real decoys and app list aren't touched)"
+  echo ""
+  echo "${B}1. A practice decoy gets opened${N}"
+  local f="$dir/Demo passwords.txt"
+  decoy_text >"$f"
+  if have inotifywait; then
+    local out="$dir/events"
+    inotifywait -q --format '%w|%e' -e open,access -- "$f" >"$out" 2>/dev/null &
+    local ip=$!
+    sleep 1
+    echo "   Pretending to be a snoop: cat \"$(basename "$f")\""
+    ( exec -a "snoop-script" bash -c 'cat -- "$1" >/dev/null; for i in 1 2 3; do sleep 1; done' _ "$f" ) &
+    local sp=$!
+    local i; for ((i = 0; i < 30; i++)); do [[ -s $out ]] && break; sleep 0.2; done
+    if [[ -s $out ]]; then
+      echo "   ${G}✓${N} the watcher saw it: $(head -n1 "$out" | cut -d'|' -f2)"
+      trip "$f" opened
+    else
+      echo "   ${R}✗${N} no event came through (inotify may be blocked here)"
+    fi
+    wait "$sp" 2>/dev/null; kill "$ip" 2>/dev/null; wait "$ip" 2>/dev/null
+  else
+    echo "   ${Y}inotify-tools isn't installed, so opens can't be seen.${N} Showing a change instead."
+    local s; s="$(statline "$f")"; echo "x" >>"$f"
+    [[ "$(statline "$f")" != "$s" ]] && trip "$f" changed
+  fi
+  echo ""
+  echo "${B}2. A spy app gets sideloaded${N}"
+  local before="$dir/apps.before"
+  printf 'com.whatsapp\tcom.android.vending\ncom.termux\tcom.google.android.packageinstaller\n' >"$before"
+  echo "   Pretending com.systemservice (a known spyware name) showed up from an APK file"
+  local SF_IOC="$dir/ioc.yaml"
+  printf -- '- name: TheTruthSpy\n  type: stalkerware\n  packages:\n  - com.systemservice\n' >"$SF_IOC"
+  rish_run() { return 1; }   # no real phone lookups in the demo
+  new_app com.systemservice com.google.android.packageinstaller
+  echo ""
+  echo "${G}Your phone should have buzzed twice${N} (needs the Termux:API app)."
+  echo "Real alerts look the same without the word DEMO. See them anytime: ${C}tripwire alerts${N}"
+  rm -rf -- "$dir"
+}
+
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# ── main ─────────────────────────────────────────────────────
+for a in "$@"; do [[ $a == --quiet || $a == -q ]] && QUIET=1; done
+cmd="${1:-status}"
+case "$cmd" in
+  on|start)       turn_on ;;
+  off)            turn_off ;;
+  stop)           stop ;;
+  restart)        stop >/dev/null; start ;;
+  status|"")      status ;;
+  demo|--demo)    demo ;;
+  alerts|log)     alerts "${2:-60}" ;;
+  apps)           apps_cmd "${2:-}" ;;
+  peek|show)      peek ;;
+  replant)        replant ;;
+  check)          one_check ;;
+  _daemon)        daemon ;;
+  -v|--version|version) echo "tripwire $VERSION" ;;
+  -h|--help|help) usage ;;
+  --quiet|-q)     turn_on ;;
+  *) echo "Unknown: $cmd"; usage; exit 2 ;;
+esac

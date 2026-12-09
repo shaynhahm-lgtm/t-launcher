@@ -182,6 +182,9 @@ command -v zoxide >/dev/null && eval "$(zoxide init zsh)"
 
 # dropwatch autostart (you had this before)
 [ -x "$HOME/bin/dropwatch" ] && "$HOME/bin/dropwatch" start --quiet 2>/dev/null
+
+# tripwire autostart (honeypot + new-app alarm)
+[ -x "$HOME/bin/tripwire" ] && "$HOME/bin/tripwire" on --quiet
 ZSHRC
 ok "Your aliases: update, py, serve, myip, ubuntu, startssh, stopssh, t, ta, tls, cheat, flasher"
 
@@ -196,6 +199,7 @@ NETWORKING: nmap = scan networks   ssh = connect remote   netkey = network scann
 LAUNCHER:   t-launcher = color-coded file launcher   pkgkey   fkey   cheat = this sheet
 CARDPUTER:  flasher = open the Cardputer flasher page (plug the Cardputer in with USB-C first)
 SECURITY:   securefront = phone privacy check   injscan-web = AI-trick scanner page   injscan --demo
+            tripwire = decoy passwords + new-app alarm   tripwire demo   tripwire alerts   tripwire peek
             sukey = Shizuku powers (Shizuku app must be started)   dropwatch pending / approve
 BACKUP:     toolkit-sync = save your setup to your private GitHub toolkit
 CHEAT
@@ -277,10 +281,14 @@ if curl -fsSL "$RAW/tools/securefront/install.sh" -o "$f" \
    && SECUREFRONT_BASE="$RAW/tools/securefront" bash "$f" </dev/null >>"$LOG" 2>&1; then
   ok "Secure Front (type: securefront)"
 else SEC_OK=""; miss "Secure Front (install failed; see ~/restore.log)"; fi
+if curl -fsSL "$RAW/tools/tripwire/install.sh" -o "$f" \
+   && TRIPWIRE_BASE="$RAW/tools/tripwire" bash "$f" </dev/null >>"$LOG" 2>&1; then
+  ok "tripwire: decoy passwords + new-app alarm (type: tripwire)"
+else miss "tripwire (install failed; see ~/restore.log)"; fi
 rm -f "$f"
 # Termux:Widget buttons. A button you already have is left as it is.
 mkdir -p "$HOME/.shortcuts"
-for b in SecureFront:securefront Scanner:injscan-web; do
+for b in SecureFront:securefront Scanner:injscan-web Tripwire:tripwire; do
   name="${b%%:*}"; cmd="$HOME/bin/${b#*:}"
   [ -e "$HOME/.shortcuts/$name" ] && continue
   [ -x "$cmd" ] || continue
