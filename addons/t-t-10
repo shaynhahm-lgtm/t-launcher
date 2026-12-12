@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# t-t-10 — Termux top 10  (t-launcher add-on)
+#
+#   t-t-10                the top 10 Termux apps and tools right now; pick one to open its
+#                         page, save its details or pull it to a file
+#   t-t-10 refresh        get the newest list now (it also refreshes itself once a day)
+#   t-t-10 list           the list as plain text, nothing asked
+#   t-t-10 save N         save #N's details to a file
+#   t-t-10 pull N         download #N's code as a .zip file (never unpacked, never run)
+#   t-t-10 savelist       save the whole top 10 to a file
+#   t-t-10 where          where saved files go
+#
+# Where the list comes from: GitHub's public search, the most-starred projects tagged
+# "termux" that someone worked on in the last 6 months and that aren't archived. Left out:
+# Termux's own build-system repos, and attack tools (brute force, phishing, flooding, SMS
+# bombers, "hack" kits). No internet, or GitHub says no? The last list it got is used, and
+# before the first one, a list built in (Dec 12 2026).
+#
+# t-t-10 only reads lists and downloads files. It never installs, unpacks or runs anything
+# it finds. A project on the list is someone else's code: read it before you run it.
+# ============================================================
+
+set -u
+
+VERSION=1
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/t-t-10"
+LIST="$CACHE/list.tsv"; PREV="$CACHE/list.prev.tsv"; META="$CACHE/meta"
+MAXAGE="${TT10_MAXAGE:-86400}"            # refresh once a day
+API="${TT10_API:-https://api.github.com}"  # tests point these two at a fake
+DLB="${TT10_DL:-https://github.com}"
+OUT="${TT10_OUT:-}"
+if [ -z "$OUT" ]; then
+  if [ -d "$HOME/storage/downloads" ] && [ -w "$HOME/storage/downloads" ]; then OUT="$HOME/storage/downloads/t-t-10"
+  else OUT="$HOME/t-t-10"; fi
+fi
+G=$'\e[1;32m'; Y=$'\e[1;33m'; R=$'\e[1;31m'; C=$'\e[1;36m'; D=$'\e[38;5;244m'; W=$'\e[1m'; N=$'\e[0m'
+[ -t 1 ] || { G=; Y=; R=; C=; D=; W=; N=; }
+
+need() { command -v "$1" >/dev/null 2>&1; }
+say()  { printf '%s\n' "$*"; }
+confirm() { local a; read -r -p "$1 [y/N] " a || return 1; [[ $a == [yY]* ]]; }
+tilde() { local p="$1"; [[ $p == "$HOME"* ]] && p="~${p#"$HOME"}"; printf '%s' "$p"; }
+now() { date +%s; }
+
+# Built-in list: what GitHub showed on Dec 12 2026, with the same rules. Used only until the
+# first refresh works. Fields: name, stars, last worked on, branch, size KB, language, about
+BUILTIN_DATE="2026-12-12"
+builtin_list() {
+  cat <<'EOF'
+pystardust/ani-cli	14225	2026-12-11	master	12173	Shell	A cli tool to browse and play anime
+termux/termux-x11	5316	2026-12-08	master	14194	Java	Termux X-server add-on.
+arxhr007/Aliens_eye	5169	2026-11-26	main	23825	Python	AI powered OSINT engine to discover and map 7,700+ social media identities across the web
+termux/termux-api	4828	2026-12-07	master	1368	Java	Termux add-on app which exposes device functionality as API to command line programs.
+Cateners/tiny_container	4479	2026-09-13	main	1742736	Kotlin	Click-to-run debian 13 with desktop environment on android!
+mayukh4/linux-android	4114	2026-12-09	main	7771	Shell	Turn an old Android phone into a GPU-accelerated Linux desktop (XFCE4 / KDE Plasma / LXQt / MATE) or a Home As
+snooppr/snoop	4088	2026-12-04	master	76896	Python	Snoop: an OSINT tool for looking up a username across sites (from its Russian description)
+termux/proot-distro	3704	2026-12-01	master	7514	Python	A utility for managing proot containers.
+AndronixApp/AndronixOrigin	3069	2026-10-01	main	2586995	Shell	Andronix: Linux distros on Android without root (Termux + proot), with desktops in Termux:X11. App 8.x scripts
+lncrawl/lightnovel-crawler	2752	2026-12-08	dev	81759	Python	Generate and download e-books from online sources.
+EOF
+}
+
+# ---------- getting the list ----------
+since_date() { # 180 days ago, as YYYY-MM-DD (GNU date, or busybox with @epoch)
+  date -u -d "@$(( $(now) - 15552000 ))" +%F 2>/dev/null || date -u -d '-180 days' +%F 2>/dev/null || echo 2026-06-01
+}
+# GitHub's answer is JSON. jq reads it if you have it, else Python. Both throw away anything
+# that isn't a plain name, number or date, and strip control characters out of descriptions
+# (a description is someone else's text and must not be able to move the cursor or recolor).
+JQ_PROG='
+  def clean: (. // "") | tostring | gsub("[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]"; " ") | gsub("\\s+"; " ") | .[0:90];
+  def bad: ((.name + " " + (.description // "") + " " + ((.topics // []) | map(select(. != "hacktoberfest")) | join(" "))) | ascii_downcase)
+           | test("brute|phish|ddos|bomber|spam|crack|password-attack|ip-?logger|ip-?tracker|hack|rat-|keylog|stealer|carding");
+  def skip: (.full_name | ascii_downcase) as $n
+           | ["termux/termux-app","termux/termux-packages","termux/termux.github.io","termux/proot","termux/termux-api-package"] | index($n);
+  [.items[]? | select((.archived | not) and (.fork | not) and (bad | not) and (skip | not))
+             | select((.full_name // "") | test("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"))
+             | select((.default_branch // "") | test("^[A-Za-z0-9_./-]+$"))]
+  | .[0:10][]
+  | [.full_name, (.stargazers_count|tostring), ((.pushed_at // "")[0:10]), .default_branch, ((.size // 0)|tostring), ((.language // "-")|clean), (.description|clean)]
+  | @tsv'
+PY_PROG='
+import json, re, sys
+bad = re.compile(r"brute|phish|ddos|bomber|spam|crack|password-attack|ip-?logger|ip-?tracker|hack|rat-|keylog|stealer|carding")
+skip = {"termux/termux-app","termux/termux-packages","termux/termux.github.io","termux/proot","termux/termux-api-package"}
+ctl = re.compile("[\x00-\x1f\x7f-\x9f​-‏‪-‮⁦-⁩]")
+def clean(s): return re.sub(r"\s+", " ", ctl.sub(" ", str(s or "")))[:90]
+d = json.load(sys.stdin); n = 0
+for it in d.get("items") or []:
+    name = str(it.get("full_name") or ""); br = str(it.get("default_branch") or "")
+    if it.get("archived") or it.get("fork") or name.lower() in skip: continue
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", name) or not re.fullmatch(r"[A-Za-z0-9_./-]+", br): continue
+    topics = " ".join(t for t in (it.get("topics") or []) if t != "hacktoberfest")
+    if bad.search((str(it.get("name") or "") + " " + str(it.get("description") or "") + " " + topics).lower()): continue
+    print("\t".join([name, str(int(it.get("stargazers_count") or 0)), str(it.get("pushed_at") or "")[:10], br,
+                     str(int(it.get("size") or 0)), clean(it.get("language") or "-"), clean(it.get("description"))]))
+    n += 1
+    if n == 10: break
+'
+parse() { # JSON on stdin -> 10 TSV rows
+  if need jq; then jq -r "$JQ_PROG"
+  elif need python3; then python3 -I -c "$PY_PROG"
+  elif need python; then python -I -c "$PY_PROG"
+  else return 3; fi
+}
+fetch() { # fetch [quiet]  -> 0 = new list saved
+  local q="${1:-}" tmp url rows
+  need curl || { [ -n "$q" ] || say "t-t-10 needs curl to get a fresh list:  pkg install curl"; return 1; }
+  need jq || need python3 || need python || { [ -n "$q" ] || say "t-t-10 needs jq (or Python) to read GitHub's answer:  pkg install jq"; return 1; }
+  mkdir -p "$CACHE" || return 1
+  tmp="$CACHE/.fetch.$$"
+  url="$API/search/repositories?q=topic:termux+archived:false+pushed:%3E$(since_date)&sort=stars&order=desc&per_page=50"
+  if ! curl -fsS --max-time 15 --max-filesize 5000000 -H 'Accept: application/vnd.github+json' \
+         -A "t-t-10/$VERSION" -o "$tmp.json" "$url" 2>"$tmp.err"; then
+    [ -n "$q" ] || say "Couldn't reach GitHub just now ($(head -c 200 "$tmp.err" | tr -d '\r' | tail -1)). Showing the last list."
+    rm -f "$tmp.json" "$tmp.err"; return 1
+  fi
+  rows="$(parse <"$tmp.json" 2>/dev/null)"; rm -f "$tmp.json" "$tmp.err"
+  if [ "$(printf '%s\n' "$rows" | grep -c .)" -lt 5 ]; then
+    [ -n "$q" ] || say "GitHub's answer didn't look right (fewer than 5 projects), so the last list stays."
+    return 1
+  fi
+  [ -f "$LIST" ] && cp -f "$LIST" "$PREV"
+  printf '%s\n' "$rows" >"$LIST.part" && mv -f "$LIST.part" "$LIST"
+  printf 'FETCHED=%s\n' "$(now)" >"$META"
+  return 0
+}
+fetched_at() { [ -f "$META" ] && sed -n 's/^FETCHED=\([0-9][0-9]*\)$/\1/p' "$META" | head -1; }
+stale() { local t; t="$(fetched_at)"; [ -z "$t" ] || [ $(( $(now) - t )) -ge "$MAXAGE" ]; }
+rows() { if [ -s "$LIST" ]; then cat "$LIST"; else builtin_list; fi; }
+source_line() {
+  local t; t="$(fetched_at)"
+  if [ -s "$LIST" ] && [ -n "$t" ]; then
+    printf 'From GitHub, %s' "$(date -d "@$t" '+%b %-d %-I:%M %p' 2>/dev/null || date -d "@$t")"
+  else printf 'Built-in list from %s (no fresh one yet)' "$BUILTIN_DATE"; fi
+}
+keep_up() { stale && fetch quiet; return 0; }   # the daily refresh, silent
+
+# ---------- showing it ----------
+short_stars() { local s="$1"; if [ "$s" -ge 1000 ]; then printf '%d.%dk' $((s / 1000)) $(( (s % 1000) / 100 )); else printf '%s' "$s"; fi; }
+is_new() { [ -s "$PREV" ] && ! cut -f1 "$PREV" | grep -qxF -- "$1"; }
+row_n() { rows | sed -n "${1}p"; }
+valid_n() { [[ ${1:-} =~ ^([1-9]|10)$ ]] && [ -n "$(row_n "$1")" ]; }
+show_list() {
+  local i=0 name stars pushed br size lang desc tag
+  say "${W}Termux top 10${N}  ${D}$(source_line)${N}"
+  while IFS=$'\t' read -r name stars pushed br size lang desc; do
+    i=$((i + 1)); tag=""; is_new "$name" && tag=" ${G}NEW${N}"
+    printf '%2d. %s%s%s  %s★ %s%s%s\n    %s%s%s\n' "$i" "$C" "$name" "$N" "$Y" "$(short_stars "$stars")" "$N" "$tag" "$D" "$desc" "$N"
+  done < <(rows)
+}
+details() { # details N
+  local name stars pushed br size lang desc
+  IFS=$'\t' read -r name stars pushed br size lang desc <<<"$(row_n "$1")"
+  say "#$1  $name"
+  say "$desc"
+  say ""
+  say "Stars: $stars · last worked on $pushed · $lang · $(( (size + 1023) / 1024 )) MB on GitHub"
+  is_new "$name" && say "NEW in the top 10 since the list before."
+  say "Page: https://github.com/$name"
+  say ""
+  say "Someone else's code: read it before you run anything from it."
+}
+
+# ---------- saving ----------
+safe_file() { printf '%s' "${1//\//-}"; }    # owner/repo -> owner-repo (both already checked: letters, digits, . _ -)
+cmd_save() { # save N : the details as a .txt
+  valid_n "${1:-}" || { say "Pick a number from the list, 1 to 10:  t-t-10 save 3"; return 1; }
+  local name f; name="$(row_n "$1" | cut -f1)"
+  mkdir -p "$OUT" || { say "Couldn't make $(tilde "$OUT")"; return 1; }
+  f="$OUT/$(safe_file "$name").txt"
+  { details "$1" | sed 's/\x1b\[[0-9;]*m//g'
+    echo "Code as a zip: https://github.com/$name/archive/refs/heads/$(row_n "$1" | cut -f4).zip"
+    echo "Saved by t-t-10 on $(date '+%Y-%m-%d %H:%M'). $(source_line)."
+  } >"$f" || { say "Couldn't write $(tilde "$f")"; return 1; }
+  say "${G}Saved:${N} $(tilde "$f")"
+}
+cmd_pull() { # pull N [yes] : the code as a .zip, never unpacked or run
+  valid_n "${1:-}" || { say "Pick a number from the list, 1 to 10:  t-t-10 pull 3"; return 1; }
+  need curl || { say "Needs curl:  pkg install curl"; return 1; }
+  local name br size f url
+  IFS=$'\t' read -r name _ _ br size _ _ <<<"$(row_n "$1")"
+  [[ $name =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ && $br =~ ^[A-Za-z0-9_./-]+$ ]] || { say "That entry's name looks wrong, so nothing was downloaded."; return 1; }
+  url="$DLB/$name/archive/refs/heads/$br.zip"
+  mkdir -p "$OUT" || { say "Couldn't make $(tilde "$OUT")"; return 1; }
+  f="$OUT/$(safe_file "$name").zip"
+  say "This downloads $name's code to $(tilde "$f")."
+  say "GitHub lists the project at $(( (size + 1023) / 1024 )) MB with its history; the zip is usually smaller."
+  say "It is only saved there: not unpacked, not installed, not run."
+  [ "${2:-}" = yes ] || confirm "Download it?" || { say "Nothing downloaded."; return 2; }
+  [ -e "$f" ] && mv -f "$f" "$f.old"
+  if curl -fL --max-time 600 --max-filesize 524288000 -A "t-t-10/$VERSION" -o "$f.part" "$url"; then
+    mv -f "$f.part" "$f"; rm -f "$f.old"
+    say "${G}Pulled:${N} $(tilde "$f")  ($(du -h "$f" | cut -f1))"
+  else
+    rm -f "$f.part"; [ -e "$f.old" ] && mv -f "$f.old" "$f"
+    say "${R}Download failed.${N} Nothing changed."; return 1
+  fi
+}
+cmd_savelist() {
+  mkdir -p "$OUT" || { say "Couldn't make $(tilde "$OUT")"; return 1; }
+  local f; f="$OUT/termux-top-10-$(date +%F).txt"
+  { show_list | sed 's/\x1b\[[0-9;]*m//g'; echo; echo "Saved by t-t-10. Pages: https://github.com/<name>"; } >"$f" \
+    && say "${G}Saved the list:${N} $(tilde "$f")"
+}
+open_page() {
+  local name; name="$(row_n "$1" | cut -f1)"
+  if need termux-open-url; then termux-open-url "https://github.com/$name"; else say "Page: https://github.com/$name"; fi
+}
+
+# ---------- the menu ----------
+act_menu() { # act_menu N
+  local c
+  while true; do
+    echo; details "$1"; echo
+    if need fzf; then
+      c="$(printf '%s\n' "page	Open its page" "save	Save its details to a file" "pull	Pull its code to a file (.zip)" "back	Back to the list" \
+          | fzf --ansi --height=10 --reverse --delimiter=$'\t' --with-nth=2 --prompt="#$1 > " --no-info | cut -f1)"
+      [ -n "$c" ] || return 0
+    else
+      say "1 Open its page · 2 Save its details · 3 Pull its code (.zip) · Enter = back"
+      read -r -p "> " c || return 0
+      case "$c" in 1) c=page ;; 2) c=save ;; 3) c=pull ;; *) c=back ;; esac
+    fi
+    case "$c" in
+      page) open_page "$1" ;;
+      save) cmd_save "$1" ;;
+      pull) cmd_pull "$1" ;;
+      *) return 0 ;;
+    esac
+    read -r -p "Enter = back" _ || return 0
+  done
+}
+menu() {
+  local c pick
+  if stale; then say "${D}Getting today's list...${N}"; fetch quiet || true; fi
+  while true; do
+    if need fzf; then
+      pick="$( { show_list | tail -n +2 | paste -d' ' - - | awk '{ print NR "\t" $0 }'
+                 printf 'r\t%s\n' "${D}↻ Refresh now${N}"
+                 printf 's\t%s\n' "${D}⇩ Save the whole list to a file${N}"
+               } \
+               | fzf --ansi --reverse --delimiter=$'\t' --with-nth=2 --no-info \
+                     --header="Termux top 10 · $(source_line)"$'\n'"pick one to open, save or pull · Esc = back" \
+                     --prompt="t-t-10 > " | cut -f1)"
+      [ -n "$pick" ] || return 0      # Esc (fzf's own status is lost in the pipe, so check what came back)
+    else
+      show_list; say ""
+      say "Type a number for that one · r = refresh · s = save the list · Enter = quit"
+      read -r -p "> " pick || return 0
+      [ -n "$pick" ] || return 0
+    fi
+    case "$pick" in
+      r) fetch || true ;;
+      s) cmd_savelist; read -r -p "Enter = back" _ ;;
+      *) valid_n "$pick" && act_menu "$pick" ;;
+    esac
+  done
+}
+
+case "${1:-}" in
+  "")       menu ;;
+  refresh)  if fetch; then show_list; else exit 1; fi ;;
+  list)     keep_up; show_list ;;
+  save)     cmd_save "${2:-}" ;;
+  pull)     cmd_pull "${2:-}" "${3:-}" ;;
+  savelist) keep_up; cmd_savelist ;;
+  where)    say "Saved files go to $(tilde "$OUT")" ;;
+  --version|version) say "t-t-10 $VERSION" ;;
+  -h|--help|help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) say "Unknown: $1.  Try:  t-t-10 help"; exit 1 ;;
+esac

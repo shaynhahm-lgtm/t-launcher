@@ -45,7 +45,7 @@ if [ -x "$P/bin/t-launcher" ]; then
   m="$(missing_of "$P/bin/pkgkey" "$P/bin/fkey" "$P/bin/topen" "$P/bin/fmget")"
   [ -z "$m" ]; row t-launcher $? "${ver:-installed}$([ -n "$m" ] && echo ", missing: $m")"
 else row t-launcher 1 "not installed"; fi
-A=(dropwatch cardkey netkey offset tdoctor clipkey talk sukey cleankey recentkey storekey boxkey)
+A=(dropwatch cardkey netkey offset tdoctor clipkey talk sukey cleankey recentkey storekey boxkey t-t-10)
 m="$(missing_of "${A[@]/#/$HOME/bin/}")"; n=$(( ${#A[@]} - $(wc -w <<<"$m") ))
 [ -z "$m" ]; row add-ons $? "$n of ${#A[@]}$([ -n "$m" ] && echo ", missing: $m")"
 

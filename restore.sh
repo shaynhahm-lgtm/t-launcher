@@ -197,6 +197,7 @@ TMUX:       t = open tmux   ta = attach   tls = list sessions
             Ctrl+b |  split side by side   Ctrl+b -  split top/bottom   Ctrl+b arrows  move between panes
 NETWORKING: nmap = scan networks   ssh = connect remote   netkey = network scanner menu
 LAUNCHER:   t-launcher = color-coded file launcher   pkgkey   fkey   cheat = this sheet
+TOP 10:     t-t-10 = Termux top 10 (fresh daily)   t-t-10 save 3 = save #3 to a file   t-t-10 pull 3 = its code as a .zip
 CARDPUTER:  flasher = open the Cardputer flasher page (plug the Cardputer in with USB-C first)
 SECURITY:   securefront = phone privacy check   injscan-web = AI-trick scanner page   injscan --demo
             tripwire = decoy passwords + new-app alarm   tripwire demo   tripwire alerts   tripwire peek
@@ -232,7 +233,7 @@ f="$(mktemp)"
 KEEPMOD=0   # dev mode already on: like t-launcher's own Update, leave files you changed alone
 [ -x "$PREFIX/bin/t-launcher" ] && [ "$(bash "$PREFIX/bin/t-launcher" --dev status 2>/dev/null)" = on ] && KEEPMOD=1
 if curl -fsSL "$RAW/install.sh" -o "$f" && T_BRANCH="$BRANCH" T_KEEP_MODIFIED="$KEEPMOD" bash "$f" --addons </dev/null >>"$LOG" 2>&1; then
-  ok "t-launcher full + add-ons: $(ls "$HOME/bin" 2>/dev/null | grep -xE 'dropwatch|cardkey|netkey|offset|tdoctor|clipkey|talk|sukey|cleankey|recentkey|storekey|boxkey' | tr '\n' ' ')"
+  ok "t-launcher full + add-ons: $(ls "$HOME/bin" 2>/dev/null | grep -xE 'dropwatch|cardkey|netkey|offset|tdoctor|clipkey|talk|sukey|cleankey|recentkey|storekey|boxkey|t-t-10' | tr '\n' ' ')"
 else
   miss "t-launcher (install failed; see ~/restore.log)"
 fi
