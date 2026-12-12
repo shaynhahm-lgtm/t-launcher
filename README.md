@@ -8,7 +8,9 @@ Comes with **topen** (open any file with the right tool), **fmget** (install the
 - **Hard to break things.** Delete goes to a trash you can undo, nothing runs or installs without asking, and uninstall keeps anything you changed.
 - **Phone-first.** Built and used on an Android phone in Termux, no laptop, no root.
 
-**New in v9.6.1:** **t-t-10**, an [add-on](#add-ons) with its own MENU row that shows the top 10 Termux apps and tools on GitHub right now and keeps that list current. Save one's details or pull its code to a file in Download. It never installs or runs what it downloads.
+**New in v9.7:** [add-ons in groups](#add-ons). **MENU → Add-ons** now sorts them into Phone care, Files, Network and gear, Job site and Power user. Tap a group's name to see just that group, and `t-launcher --addons` prints the same list as plain text.
+
+**v9.6.1:** **t-t-10**, an [add-on](#add-ons) with its own MENU row that shows the top 10 Termux apps and tools on GitHub right now and keeps that list current. Save one's details or pull its code to a file in Download. It never installs or runs what it downloads.
 
 **v9.6:** **boxkey**, a new [add-on](#add-ons) that runs a whole Linux system (Ubuntu, Debian, Alpine, Fedora) inside Termux through proot-distro. No root, and not Docker. `boxkey guide` explains in plain words what a container is for and what goes in one.
 
@@ -36,7 +38,7 @@ Comes with **topen** (open any file with the right tool), **fmget** (install the
 <tr>
 <td>The menu</td>
 <td>tdoctor checks your setup</td>
-<td><b>Coming soon:</b> add-ons in groups</td>
+<td>Add-ons in groups</td>
 </tr>
 </table>
 
@@ -190,9 +192,19 @@ fmget -l             what's installed
 
 ## Add-ons
 
-Twelve extra tools, each one a single script in [`addons/`](addons). They install to `~/bin`, run on their own or from **MENU → Add-ons**, and install anything they need (nmap, curl, fzf...) the first time you use them.
+Thirteen extra tools, each one a single script in [`addons/`](addons). They install to `~/bin`, run on their own or from **MENU → Add-ons**, and install anything they need (nmap, curl, fzf...) the first time you use them.
 
-Every add-on has a block in [`addons/INDEX`](addons/INDEX): a short and long description, a suggested experience level, what it needs (packages, permissions, companion apps, hardware) and any warning. t-launcher, the installer and cleankey all take their add-on list from that one file. It is plain data and is never run. Writing your own add-on? Put `t-launcher add-on` in the first few lines of the script and it shows up in **MENU → Add-ons** even without an index entry.
+**MENU → Add-ons** sorts them into five groups. Tap a group's name to see just that group, or type to search all of them. `t-launcher --addons` prints the same list in plain text.
+
+| Group | Add-ons |
+|---|---|
+| **Phone care** | tdoctor, cleankey, storekey |
+| **Files** | recentkey, clipkey, dropwatch |
+| **Network and gear** | netkey, cardkey, t-t-10 |
+| **Job site** | offset |
+| **Power user** | talk, sukey, boxkey |
+
+Every add-on has a block in [`addons/INDEX`](addons/INDEX): a short and long description, a suggested experience level, its group, what it needs (packages, permissions, companion apps, hardware) and any warning. t-launcher, the installer and cleankey all take their add-on list from that one file. It is plain data and is never run. Writing your own add-on? Put `t-launcher add-on` in the first few lines of the script and it shows up in **MENU → Add-ons** even without an index entry.
 
 | Add-on | What it does |
 |---|---|
