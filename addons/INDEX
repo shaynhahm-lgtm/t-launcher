@@ -125,3 +125,10 @@ example: boxkey guide
 level: power
 pkgs: proot-distro
 warning: "boxkey remove" deletes a container and every file saved inside it, for good (it asks you to type the name). Containers can use a few GB once you install things.
+
+name: t-t-10
+short: Termux top 10, kept current
+long: The 10 most-starred Termux apps and tools people are working on right now (GitHub, fresh once a day). Save one's details or pull its code to a file. Attack tools are left out.
+example: t-t-10
+level: new
+pkgs: curl, jq
