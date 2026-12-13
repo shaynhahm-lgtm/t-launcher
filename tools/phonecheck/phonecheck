@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# phonecheck - one read-only look at your phone's protection (part of Secure Front).
+# Shows: is tripwire running, its latest alerts, apps installed since a date,
+# apps allowed to install other apps, USB / wireless debugging, APK files in Download.
+# It never changes, deletes or uninstalls anything.
+#   phonecheck [YYYY-MM-DD]     default date: 2026-12-07
+set -u
+SINCE="${1:-2026-12-07}"
+DL="$HOME/storage/downloads"
+if [ -t 1 ]; then B=$'\e[1m'; G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; D=$'\e[2m'; N=$'\e[0m'; else B=; G=; Y=; R=; D=; N=; fi
+flags=0
+flag(){ flags=$((flags+1)); echo "  ${R}!${N} $*"; }
+ok(){ echo "  ${G}✓${N} $*"; }
+note(){ echo "  ${Y}?${N} $*"; }
+
+find_rish(){ local c; for c in "$HOME/.local/share/sukey/rish" "$(command -v rish 2>/dev/null)" "$HOME/bin/rish"; do
+  [ -n "$c" ] && [ -f "$c" ] && [ -x "$c" ] && { printf '%s' "$c"; return 0; }; done; return 1; }
+rsh(){ local r; r="$(find_rish)" || return 1; RISH_APPLICATION_ID=com.termux timeout "${2:-30}" "$r" -c "$1" </dev/null 2>/dev/null; }
+SHIZ=0; o="$(rsh 'id -u' 10)" && [[ "$(tail -n1 <<<"$o" | tr -dc 0-9)" =~ ^(2000|0)$ ]] && SHIZ=1
+
+echo "${B}phonecheck${N} ${D}(read-only, apps since $SINCE)${N}"
+
+echo; echo "${B}1. Tripwire${N}"
+if command -v tripwire >/dev/null; then
+  st="$(tripwire 2>&1)"
+  if grep -q 'watching (pid' <<<"$st"; then ok "running"; else flag "tripwire is NOT running. Start it: tripwire on"; fi
+  grep -q 'decoy missing' <<<"$st" && flag "a decoy file is missing (tripwire replant)"
+  echo "  ${D}latest alerts:${N}"
+  tripwire alerts 8 2>/dev/null | sed 's/^/    /'
+else
+  flag "tripwire isn't installed"
+fi
+
+echo; echo "${B}2. Apps installed since $SINCE${N}"
+if [ $SHIZ = 1 ]; then
+  third="$(rsh 'pm list packages -3' 60 | sed -n 's/^package://p' | tr -d '\r' | sort -u)"
+  dump="$(rsh 'dumpsys package packages' 120)"
+  list="$(awk -v since="$SINCE" '
+    /^  Package \[/ { if (p!="" && fi>=since) print fi "\t" p "\t" ins; p=$2; gsub(/[\[\]]/,"",p); fi=""; ins="" }
+    /firstInstallTime=/ { sub(/.*firstInstallTime=/,""); fi=substr($0,1,16) }
+    /installerPackageName=/ && ins=="" { sub(/.*installerPackageName=/,""); ins=$1 }
+    END { if (p!="" && fi>=since) print fi "\t" p "\t" ins }' <<<"$dump" | sort)"
+  n=0
+  while IFS=$'\t' read -r when pkg ins; do
+    [ -n "$pkg" ] || continue
+    grep -qxF "$pkg" <<<"$third" || continue
+    case "$ins" in
+      com.android.vending) src="Play Store" ;; com.sec.android.app.samsungapps) src="Galaxy Store" ;;
+      org.fdroid.fdroid|org.fdroid.basic) src="F-Droid" ;; null|"") src="${R}unknown source${N}" ;;
+      com.google.android.packageinstaller|com.android.packageinstaller|com.samsung.android.packageinstaller) src="${R}APK file${N}" ;;
+      *) src="$ins" ;;
+    esac
+    echo "  $when  $pkg  ($src)"; n=$((n+1))
+  done <<<"$list"
+  [ $n = 0 ] && ok "no new apps" || echo "  ${D}$n app(s). Any you don't recognise: look it up before opening it.${N}"
+else
+  note "Shizuku isn't running, so the app list can't be read. Start it (sukey start), then run this again."
+fi
+
+echo; echo "${B}3. Apps allowed to install other apps${N}"
+if [ $SHIZ = 1 ]; then
+  al="$(rsh 'appops query-op --user 0 REQUEST_INSTALL_PACKAGES allow' 30 | grep -E '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$' | sort -u)"
+  if [ -n "$al" ]; then sed 's/^/  - /' <<<"$al"; echo "  ${D}Normal for browsers, file managers, F-Droid, Termux. Anything else: turn it off in App info.${N}"; else ok "none"; fi
+else note "needs Shizuku"; fi
+
+echo; echo "${B}4. Debugging${N}"
+if [ $SHIZ = 1 ]; then
+  w="$(rsh 'settings get global adb_wifi_enabled' 10 | tr -dc 0-9)"; u="$(rsh 'settings get global adb_enabled' 10 | tr -dc 0-9)"
+  [ "$w" = 1 ] && flag "Wireless debugging is ON. Turn it off in Developer options. Shizuku keeps running until your next restart." || ok "wireless debugging off"
+  [ "$u" = 1 ] && note "USB debugging is on (Shizuku may need it; fine if you set it up)" || ok "USB debugging off"
+else note "needs Shizuku"; fi
+
+echo; echo "${B}5. APK files in Download${N}"
+apks="$(find -L "$DL" -maxdepth 1 -type f \( -iname '*.apk' -o -iname '*.apks' -o -iname '*.xapk' -o -iname '*.apkm' \) -printf '%TY-%Tm-%Td  %f\n' 2>/dev/null | sort)"
+[ -n "$apks" ] && sed 's/^/  /' <<<"$apks" && echo "  ${D}Delete any you didn't download yourself.${N}" || ok "none"
+
+echo
+[ $flags = 0 ] && echo "${G}${B}Nothing alarming found.${N} Check the lists above for anything you don't recognise." \
+               || echo "${R}${B}$flags thing(s) to look at${N} (marked !)."
