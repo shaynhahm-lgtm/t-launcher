@@ -1,0 +1,67 @@
+#!/data/data/com.termux/files/usr/bin/env bash
+# aitrap - watches the AI canary on the t-launcher page.
+# The README has a note that only an AI agent would act on: it asks the agent
+# to open a canary link. That link posts to a free ntfy.sh topic (no account).
+# aitrap reads that topic and pops a phone notification for every hit.
+#
+#   aitrap          check now, notify on new hits (the scheduler runs this)
+#   aitrap setup    install what it needs, turn on the 15-minute check, run a test
+#   aitrap test     fire the canary yourself to see an alert
+#   aitrap log      show every hit so far
+#   aitrap on|off   turn the 15-minute check on or off
+
+TOPIC="tlc-dcf53c1a8b01c5e1"
+NTFY="${AITRAP_NTFY:-https://ntfy.sh}"
+STATE="$HOME/.aitrap"; LOG="$STATE/hits.log"; LAST="$STATE/last"
+JOB=4207
+mkdir -p "$STATE"; touch "$LOG"
+
+clean(){ tr -cd '[:print:]' | cut -c1-200; }   # hit text is written by strangers
+
+check(){
+  local since out n=0 id t ev title msg when
+  since=$(cat "$LAST" 2>/dev/null); [ -n "$since" ] || since=12h
+  out=$(curl -fsS --max-time 25 "$NTFY/$TOPIC/json?poll=1&since=$since") || {
+    echo "aitrap: couldn't reach ntfy.sh right now"; return 1; }
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    ev=$(jq -r '.event // empty' <<<"$line" 2>/dev/null); [ "$ev" = message ] || continue
+    id=$(jq -r '.id' <<<"$line" | clean)
+    grep -q "^$id " "$LOG" && continue
+    t=$(jq -r '.time' <<<"$line")
+    title=$(jq -r '.title // ""' <<<"$line" | clean)
+    msg=$(jq -r '.message // ""' <<<"$line" | clean)
+    when=$(date -d "@$t" '+%b %d %I:%M %p' 2>/dev/null || echo "$t")
+    printf '%s %s | %s | %s\n' "$id" "$when" "$title" "$msg" >> "$LOG"
+    printf '%s  %s  %s\n' "$when" "$title" "$msg"
+    command -v termux-notification >/dev/null &&
+      termux-notification --id "aitrap-$id" --title "AI took the bait ($when)" --content "$msg"
+    echo "$id" > "$LAST"; n=$((n+1))
+  done <<<"$out"
+  [ "$n" -gt 0 ] || echo "aitrap: no new hits"
+}
+
+fire(){
+  curl -fsS --max-time 20 -o /dev/null \
+    "$NTFY/$TOPIC/publish?title=TEST&message=aitrap+self-test+from+your+phone" &&
+    echo "aitrap: test canary fired"
+}
+
+on(){
+  termux-job-scheduler --job-id $JOB --period-ms 900000 --network any \
+    --persisted true --script "$HOME/bin/aitrap" >/dev/null &&
+    echo "aitrap: checking every 15 minutes"
+}
+
+case "${1:-}" in
+  "")    check ;;
+  setup) for p in jq curl termux-api; do
+           command -v "${p/termux-api/termux-notification}" >/dev/null || pkg install -y "$p"
+         done
+         on; fire; sleep 4; check ;;
+  test)  fire; sleep 4; check ;;
+  log)   [ -s "$LOG" ] && cut -d' ' -f2- "$LOG" || echo "aitrap: no hits yet" ;;
+  on)    on ;;
+  off)   termux-job-scheduler --cancel --job-id $JOB >/dev/null; echo "aitrap: off" ;;
+  *)     sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

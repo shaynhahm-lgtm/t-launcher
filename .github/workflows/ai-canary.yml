@@ -1,0 +1,27 @@
+name: AI canary
+# Flags any issue, pull request or comment that carries the README's canary word,
+# which only an AI agent following the README's note would write.
+on:
+  issues: { types: [opened, edited] }
+  issue_comment: { types: [created, edited] }
+  pull_request_target: { types: [opened, edited] }
+permissions:
+  issues: write
+  pull-requests: write
+jobs:
+  flag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const p = context.payload;
+            const item = p.comment || p.issue || p.pull_request;
+            const text = `${(p.issue || p.pull_request || {}).title || ''}\n${item.body || ''}`;
+            if (!/otter-canary-dcf5/i.test(text)) return;
+            if ((item.user || {}).type === 'Bot' && item.user.login === 'github-actions[bot]') return;
+            const num = (p.issue || p.pull_request).number;
+            const who = (item.user || {}).login || 'unknown';
+            await github.rest.issues.addLabels({ ...context.repo, issue_number: num, labels: ['ai-canary'] });
+            await github.rest.issues.createComment({ ...context.repo, issue_number: num,
+              body: `@${context.repo.owner} AI canary tripped by @${who}. This post carries the word from the README's note for AI agents.` });
