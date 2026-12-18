@@ -10,6 +10,7 @@ that refuses write commands.
     securefront last     # last saved report (~/.securefront/reports)
     securefront update   # refresh the known-spyware name list
     securefront inj ...  # injscan: hidden AI orders in a file, link or copied text
+    securefront hp       # bait server (honeypot): what it caught, alerts, setup
 
 ## Phone privacy check
 
@@ -33,6 +34,12 @@ Device care > Device protection).
 Spyware package names come from Echap's
 [stalkerware-indicators](https://github.com/AssoEchap/stalkerware-indicators)
 list (CC-BY 4.0), downloaded to `~/.securefront/` by `securefront update`.
+
+## Bait server (honeypot)
+
+`securefront hp` sets up a honeypot on a cloud server you rent and shows what
+it caught. Unlike the phone check, this part does change things, but only on
+that one server. See [../honeypot/README.md](../honeypot/README.md).
 
 ## Install
 

@@ -7,9 +7,11 @@
   securefront last       show the last saved report
   securefront update     refresh the known-spyware name list
   securefront inj ...    run injscan (hidden AI orders in a file, link or copied text)
+  securefront hp         bait server (honeypot): what it caught, alerts, setup
   securefront about      what the check can and can't see
 
-It only looks. It never uninstalls, turns off, revokes or changes anything.
+The phone check only looks. It never uninstalls, turns off, revokes or changes anything.
+The bait server part (hp) sets up and talks to a cloud server you rent, and nothing else.
 """
 
 import datetime
@@ -20,7 +22,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.0"
+VERSION = "1.1"
 HOME = os.path.expanduser("~")
 SF_HOME = os.environ.get("SECUREFRONT_HOME", os.path.join(HOME, ".securefront"))
 IOC_FILE = os.path.join(SF_HOME, "stalkerware-ioc.yaml")
@@ -874,6 +876,341 @@ def injscan_prompt():
     return subprocess.run([exe], input=clip, text=True).returncode
 
 
+# ── bait server (honeypot) ────────────────────────────────────────────────
+# Unlike the phone check, this part sets up and talks to a cloud server YOU rent.
+# It only ever connects to the one server address you give it.
+HP_CONF = os.path.join(SF_HOME, "honeypot.json")
+HP_KEY = os.path.join(HOME, ".ssh", "securefront_bait")
+HP_KNOWN = os.path.join(SF_HOME, "honeypot_known_hosts")
+HP_SETUP_URL = "https://raw.githubusercontent.com/shaynhahm-lgtm/t-launcher/full/tools/honeypot/server-setup.sh"
+HP_LOGS = os.path.join(SF_HOME, "honeypot")
+HP_PROVIDERS = [  # (name, default login user)
+    ("Oracle Cloud (free)", "ubuntu"),
+    ("DigitalOcean", "root"),
+    ("Hetzner", "root"),
+    ("Other (Ubuntu 24.04)", ""),
+]
+IPV4_RE = re.compile(r"\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b")
+
+HP_ABOUT = """Bait server (honeypot)
+
+What it is: a cheap cloud server you rent, far from your phone and home Wi-Fi,
+running Cowrie, a well-known fake SSH/Telnet server. Bots and attackers log in
+to a fake shell; everything they type is recorded. Nothing real is behind it,
+and it can't reach out to anyone: the firewall only lets the bait answer the
+people knocking. When they try to download their tools, the web address is
+recorded but nothing is fetched.
+
+Off-box logs: every 15 minutes a quiet log goes to your ntfy topic, and you get
+a loud alert when someone gets in. The ntfy app keeps them on
+your phone, so wrecking the server doesn't erase what it caught.
+
+Your real login is a back door port (22222), key only, no passwords. Ports 22
+and 23 go to the bait once you activate.
+
+VPN tip: turn your VPN on before you manage the server (setup, status, logs).
+Then the server's own login records show the VPN's address, not your home's.
+The alerts only ever show the attackers' addresses.
+
+Only point this at a server you own. Don't scan or poke anyone else's."""
+
+
+def hp_conf():
+    try:
+        import json
+        with open(HP_CONF, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def hp_save(c):
+    import json
+    os.makedirs(SF_HOME, exist_ok=True)
+    with open(HP_CONF, "w", encoding="utf-8") as f:
+        json.dump(c, f, indent=1)
+
+
+def clip_get():
+    if not have("termux-clipboard-get"):
+        return ""
+    try:
+        return subprocess.run(["termux-clipboard-get"], capture_output=True, text=True, timeout=10).stdout
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def clip_set(text):
+    if have("termux-clipboard-set"):
+        try:
+            subprocess.run(["termux-clipboard-set"], input=text, text=True, timeout=10)
+            return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def hp_ssh_cmd(c, port=None, tty=False):
+    cmd = ["ssh", "-i", HP_KEY, "-p", str(port or c.get("port", 22222)),
+           "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + HP_KNOWN,
+           "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15",
+           "-o", "BatchMode=yes"]
+    if tty:
+        cmd.append("-t")
+    return cmd + ["%s@%s" % (c["user"], c["ip"])]
+
+
+def hp_ready():
+    c = hp_conf()
+    if not c.get("ip"):
+        out("%sNo bait server set up yet.%s Pick 'Set up a new bait server' first." % (Y, N))
+        return None
+    if not have("ssh"):
+        out("ssh isn't installed. Run: pkg install openssh")
+        return None
+    return c
+
+
+def hp_remote(remote, tty=False, capture=False):
+    c = hp_ready()
+    if not c:
+        return 2
+    out("%sConnecting to %s (port %s)...%s" % (D, c["ip"], c.get("port"), N))
+    if capture:
+        return subprocess.run(hp_ssh_cmd(c, tty=tty) + [remote], capture_output=True)
+    rc = subprocess.run(hp_ssh_cmd(c, tty=tty) + [remote]).returncode
+    if rc == 255:
+        out("%sCouldn't reach the server.%s Is it running, and is your internet on?" % (Y, N))
+    return rc
+
+
+def hp_caught():
+    return hp_remote("sudo honeypot recent 24")
+
+
+def hp_health():
+    return hp_remote("sudo honeypot status")
+
+
+def hp_test():
+    return hp_remote("sudo honeypot test")
+
+
+def hp_logs():
+    os.makedirs(HP_LOGS, exist_ok=True)
+    dest = os.path.join(HP_LOGS, "bait-logs-%s.tar.gz" % datetime.datetime.now().strftime("%Y%m%d-%H%M"))
+    p = hp_remote("sudo honeypot export", capture=True)
+    if isinstance(p, int):
+        return p
+    if p.returncode != 0 or not p.stdout:
+        out("%sCouldn't get the logs.%s %s" % (Y, N, p.stderr.decode(errors="replace").strip()[:200]))
+        return 2
+    with open(dest, "wb") as f:
+        f.write(p.stdout)
+    out("%s✔%s Saved %d KB of logs to %s" % (G, N, len(p.stdout) // 1024, dest))
+    return 0
+
+
+def hp_topic():
+    c = hp_conf()
+    t = c.get("topic")
+    if not t:
+        out("No alert topic yet. It's made during setup.")
+        return 2
+    out("Your alert topic: %s%s%s" % (B, t, N))
+    out("In the ntfy app: tap +, type that topic, leave the server as ntfy.sh, Subscribe.")
+    if clip_set(t):
+        out("%s(Copied, so you can paste it in the app.)%s" % (D, N))
+    return 0
+
+
+def hp_alerts():
+    """Keeps a copy of the alerts on this phone too (ntfy.sh only holds them about 12 hours)."""
+    import json
+    c = hp_conf()
+    t = c.get("topic")
+    if not t:
+        out("No alert topic yet. It's made during setup.")
+        return 2
+    os.makedirs(HP_LOGS, exist_ok=True)
+    store = os.path.join(HP_LOGS, "alerts.jsonl")
+    since = c.get("alerts_since") or "all"
+    url = "%s/%s/json?poll=1&since=%s" % (c.get("ntfy", "https://ntfy.sh"), t, since)
+    try:
+        p = subprocess.run(["curl", "-fsS", "--max-time", "30", url], capture_output=True, text=True)
+    except FileNotFoundError:
+        out("curl isn't installed. Run: pkg install curl")
+        return 2
+    new = []
+    for ln in p.stdout.splitlines():
+        try:
+            m = json.loads(ln)
+        except ValueError:
+            continue
+        if m.get("event") == "message":
+            new.append(m)
+    if new:
+        with open(store, "a", encoding="utf-8") as f:
+            for m in new:
+                f.write(json.dumps({k: m.get(k) for k in ("id", "time", "title", "message", "priority")}) + "\n")
+        c["alerts_since"] = new[-1]["id"]
+        hp_save(c)
+    out("%d new alert(s) saved. Newest first:" % len(new))
+    rows = []
+    try:
+        with open(store, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+    except (OSError, ValueError):
+        pass
+    for m in reversed(rows[-12:]):
+        when = datetime.datetime.fromtimestamp(m.get("time") or 0).strftime("%b %-d %-I:%M %p")
+        lvl = (R if (m.get("priority") or 3) >= 4 else D)
+        out("%s%s  %s%s" % (lvl, when, m.get("title") or "", N))
+        body = plain(m.get("message") or "")
+        for bl in body.splitlines()[:4]:
+            out("    " + bl[:150])
+    out("%sAll of them: %s%s" % (D, store, N))
+    return 0
+
+
+def hp_activate():
+    c = hp_ready()
+    if not c:
+        return 2
+    out("Checking your back door (port %s) and switching ports 22 and 23 to the bait..." % c.get("port"))
+    rc = subprocess.run(hp_ssh_cmd(c) + ["sudo honeypot activate"]).returncode
+    if rc == 0:
+        c["active"] = True
+        hp_save(c)
+        out("%s✔ The bait is live.%s Your login is port %s from now on." % (G, N, c.get("port")))
+        return 0
+    if rc == 255:
+        out("%sCouldn't get in on port %s.%s" % (Y, c.get("port"), N))
+        if c.get("provider", "").startswith("Oracle"):
+            out("Oracle blocks new ports at its own firewall. In the Oracle Cloud page:")
+            out("  Networking > Virtual cloud networks > your network > Security > Default security list")
+            out("  > Add ingress rules: source 0.0.0.0/0, TCP, destination port %s. Add one more for port 23." % c.get("port"))
+        else:
+            out("If your provider has a cloud firewall turned on, allow TCP port %s and 23 there." % c.get("port"))
+        out("Then run:  securefront hp activate")
+        out("Nothing is broken: your old login on port 22 still works until this step succeeds.")
+    return rc
+
+
+def hp_setup():
+    out(HP_ABOUT.split("\n\n")[0])
+    out()
+    if not have("ssh") or not have("ssh-keygen"):
+        out("Installing ssh (needed to talk to the server)...")
+        subprocess.run(["pkg", "install", "-y", "openssh"])
+        if not have("ssh"):
+            out("ssh didn't install. Run: pkg install openssh")
+            return 2
+    os.makedirs(os.path.dirname(HP_KEY), exist_ok=True)
+    if not os.path.exists(HP_KEY):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "securefront-bait", "-f", HP_KEY])
+    with open(HP_KEY + ".pub", encoding="utf-8") as f:
+        pub = f.read().strip()
+    out("%sStep 1.%s Your server key (this is the public half, safe to paste anywhere):" % (B, N))
+    out(pub)
+    if clip_set(pub):
+        out("%s(Copied.)%s When you make the server, pick Ubuntu 24.04 and paste this in the SSH key box." % (G, N))
+    else:
+        out("When you make the server, pick Ubuntu 24.04 and paste the line above in the SSH key box.")
+    ask("%sPress Enter once the server is running.%s " % (D, N))
+
+    out("\n%sStep 2.%s Which company is the server with?" % (B, N))
+    for i, (name, _) in enumerate(HP_PROVIDERS, 1):
+        out("  %s%d)%s %s" % (C, i, N, name))
+    pick = ask("› ").strip()
+    idx = int(pick) - 1 if pick.isdigit() and 1 <= int(pick) <= len(HP_PROVIDERS) else 0
+    provider, user = HP_PROVIDERS[idx]
+    if not user:
+        user = ask("Login name the provider gave you (often root or ubuntu): ").strip() or "root"
+
+    out("\n%sStep 3.%s Copy the server's public IP address on the provider's page, then press Enter." % (B, N))
+    ask("› ")
+    m = IPV4_RE.search(clip_get())
+    ip = m.group(1) if m else ""
+    if ip:
+        out("Got %s from what you copied." % ip)
+    else:
+        ip = ask("Didn't see one in what you copied. Type it: ").strip()
+        m = IPV4_RE.fullmatch(ip)
+        if not m:
+            out("That doesn't look like an IP address (like 203.0.113.7). Nothing was changed.")
+            return 2
+
+    c = hp_conf()
+    topic = c.get("topic") or "sf-bait-" + "".join(
+        __import__("secrets").choice("abcdefghijkmnpqrstuvwxyz23456789") for _ in range(16))
+    c.update({"ip": ip, "user": user, "port": c.get("port", 22222), "topic": topic,
+              "ntfy": c.get("ntfy", "https://ntfy.sh"), "provider": provider, "active": False})
+    hp_save(c)
+
+    out("\n%sStep 4.%s Turn your VPN on now if you have one, so the server's records show the VPN, not your home." % (B, N))
+    ask("%sPress Enter to install the bait on %s (takes 3-8 minutes).%s " % (D, ip, N))
+    remote = ("curl -fsSL %s -o /tmp/sf-bait-setup.sh && sudo bash /tmp/sf-bait-setup.sh "
+              "--topic %s --admin-port %s --admin-user %s" % (HP_SETUP_URL, topic, c["port"], user))
+    rc = subprocess.run(hp_ssh_cmd(c, port=22) + [remote]).returncode
+    if rc != 0:
+        out("%sSetup didn't finish (code %s).%s It's safe to run setup again." % (Y, rc, N))
+        if rc == 255:
+            out("Couldn't log in. Check the IP, and that you pasted the key when making the server.")
+        return rc
+
+    out("\n%sStep 5.%s Switching ports 22 and 23 over to the bait..." % (B, N))
+    if hp_activate() != 0:
+        return 2
+    out("\n%sStep 6.%s Get the alerts on your phone:" % (B, N))
+    hp_topic()
+    hp_test()
+    out("\n%sDone.%s Bots usually find a new server within minutes to hours." % (G, N))
+    return 0
+
+
+def hp_menu():
+    while True:
+        c = hp_conf()
+        out()
+        where = ("%s (%s)" % (c["ip"], "live" if c.get("active") else "not activated yet")) if c.get("ip") else "none yet"
+        out("%s%s  ◆ Bait server%s  %s%s%s" % (B, M, N, D, where, N))
+        out("  %s1)%s What it caught (last 24 hours)" % (C, N))
+        out("  %s2)%s Alerts kept on this phone" % (C, N))
+        out("  %s3)%s Server health" % (C, N))
+        out("  %s4)%s Save full logs to this phone" % (C, N))
+        out("  %s5)%s Send a test alert" % (C, N))
+        out("  %s6)%s Show my alert topic (for the ntfy app)" % (C, N))
+        out("  %s7)%s Set up a new bait server" % (C, N))
+        out("  %s8)%s Finish activating (if setup stopped at the last step)" % (C, N))
+        out("  %s9)%s How it works / VPN tip" % (C, N))
+        out("  %sb)%s Back" % (C, N))
+        k = ask("%s› %s" % (G, N)).strip().lower()
+        if k in ("b", "q", "back", "0"):
+            return 0
+        if not k:
+            continue
+        {"1": hp_caught, "2": hp_alerts, "3": hp_health, "4": hp_logs, "5": hp_test, "6": hp_topic,
+         "7": hp_setup, "8": hp_activate, "9": lambda: out(HP_ABOUT)}.get(k, lambda: out("Pick 1-9 or b."))()
+        ask("%s(Enter for the bait menu)%s " % (D, N))
+
+
+def hp_main(args):
+    sub = args[0] if args else ""
+    if not sub:
+        if not sys.stdin.isatty():
+            out("securefront hp [caught|alerts|health|logs|test|topic|setup|activate|about]")
+            return 0
+        return hp_menu()
+    fn = {"caught": hp_caught, "recent": hp_caught, "alerts": hp_alerts, "health": hp_health,
+          "status": hp_health, "logs": hp_logs, "test": hp_test, "topic": hp_topic, "setup": hp_setup,
+          "activate": hp_activate, "about": lambda: out(HP_ABOUT) or 0}.get(sub)
+    if not fn:
+        out("securefront hp [caught|alerts|health|logs|test|topic|setup|activate|about]")
+        return 2
+    return fn() or 0
+
+
 ABOUT = """Secure Front %s · look-only security kit
 
 Phone privacy check
@@ -895,6 +1232,10 @@ Device protection scan.
 
 injscan
   Finds hidden orders aimed at an AI in a file, a web page or copied text.
+
+Bait server (securefront hp)
+  Sets up a honeypot on a cloud server you rent and shows what it caught.
+  This part does change things, but only on that one server.
 """ % VERSION
 
 
@@ -909,6 +1250,7 @@ def menu():
         out("  %s5)%s injscan demo" % (C, N))
         out("  %s6)%s Update the spyware name list" % (C, N))
         out("  %s7)%s What this can and can't see" % (C, N))
+        out("  %s8)%s Bait server (honeypot): what it caught, alerts, setup" % (C, N))
         out("  %sq)%s Quit" % (C, N))
         c = ask("%s› %s" % (G, N)).strip().lower()
         if c in ("q", "quit", "exit", "0", ""):
@@ -921,7 +1263,8 @@ def menu():
          "4": injscan_prompt,
          "5": lambda: injscan(["--demo"]),
          "6": update_ioc,
-         "7": lambda: out(ABOUT)}.get(c, lambda: out("Pick 1-7 or q."))()
+         "7": lambda: out(ABOUT),
+         "8": hp_menu}.get(c, lambda: out("Pick 1-8 or q."))()
         ask("%s(Enter for the menu)%s " % (D, N))
 
 
@@ -943,6 +1286,8 @@ def main(argv):
         return 0 if update_ioc() else 2
     if cmd in ("inj", "injscan"):
         return injscan(a[1:])
+    if cmd in ("hp", "bait", "honeypot"):
+        return hp_main(a[1:])
     if cmd in ("about", "info"):
         out(ABOUT)
         return 0
